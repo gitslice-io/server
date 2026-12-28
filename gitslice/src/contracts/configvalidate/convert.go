@@ -6,7 +6,9 @@ import (
 
 	"gitslice.io/gitslice/contracts/agentconfig"
 	"gitslice.io/gitslice/contracts/automationspec"
+	"gitslice.io/gitslice/contracts/cachecfg"
 	"gitslice.io/gitslice/contracts/checks"
+	"gitslice.io/gitslice/contracts/fileschema"
 	"gitslice.io/gitslice/contracts/hooks"
 	"gitslice.io/gitslice/contracts/mergerules"
 	"gitslice.io/gitslice/contracts/owners"
@@ -51,6 +53,7 @@ func automationDefaultsToProto(d *automationspec.Defaults) *configv1.AutomationD
 	out := &configv1.AutomationDefaults{
 		RunsOn:    cloneStrings(d.RunsOn),
 		Checkout:  d.Checkout,
+		Exclude:   cloneStrings(d.Exclude),
 		Image:     d.Image,
 		Build:     buildToProto(d.Build),
 		Setup:     cloneStrings(d.Setup),
@@ -59,6 +62,7 @@ func automationDefaultsToProto(d *automationspec.Defaults) *configv1.AutomationD
 		Memory:    d.Memory,
 		Cpus:      d.CPUs,
 		TimeoutMs: d.Timeout.Milliseconds(),
+		LocalCi:   d.LocalCI,
 	}
 	if d.ContainerNetwork != nil {
 		out.ContainerNetwork = *d.ContainerNetwork
@@ -82,6 +86,8 @@ func automationDefaultsToProto(d *automationspec.Defaults) *configv1.AutomationD
 func automationToProto(a automationspec.Automation) *configv1.Automation {
 	out := &configv1.Automation{
 		Description:      a.Description,
+		DisplayName:      a.DisplayName,
+		Slice:            a.Slice,
 		On:               cloneStrings(a.On),
 		Paths:            cloneStrings(a.Paths),
 		Changes:          cloneStrings(a.Changes),
@@ -95,12 +101,37 @@ func automationToProto(a automationspec.Automation) *configv1.Automation {
 		Egress:           a.Egress,
 		Checks:           cloneStrings(a.Checks),
 		Required:         a.Required,
+		LocalCi:          a.LocalCI,
 		Concurrency:      a.Concurrency,
 		ConcurrencyGroup: a.ConcurrencyGroup,
 		TimeoutMs:        a.Timeout.Milliseconds(),
 		TimeoutExplicit:  a.TimeoutExplicit,
 		Retry:            int32(a.Retry),
 		Action:           actionToProto(a.Action),
+	}
+	if a.Enabled != nil {
+		v := *a.Enabled
+		out.Enabled = &v
+	}
+	if a.Filter != nil {
+		out.Filter = &configv1.EventFilter{
+			Labels:     cloneStrings(a.Filter.Labels),
+			Slices:     cloneStrings(a.Filter.Slices),
+			ActorRoles: cloneStrings(a.Filter.ActorRoles),
+		}
+	}
+	if a.Schedule != nil {
+		out.Schedule = &configv1.ScheduleSpec{
+			Cron:     a.Schedule.Cron,
+			Timezone: a.Schedule.Timezone,
+		}
+	}
+	if a.Webhook != nil {
+		out.Webhook = &configv1.InboundWebhookSpec{
+			Secret:          a.Webhook.Secret,
+			SignatureHeader: a.Webhook.SignatureHeader,
+			SignatureScheme: a.Webhook.SignatureScheme,
+		}
 	}
 	return out
 }
@@ -182,6 +213,30 @@ func actionToProto(act automationspec.Action) *configv1.Action {
 			out.Steps = append(out.Steps, stepToProto(step))
 		}
 	}
+	if act.Agent != nil {
+		ag := act.Agent
+		pbAg := &configv1.AgentAction{
+			RunsOn:                cloneStrings(ag.RunsOn),
+			Harness:               ag.Harness,
+			Model:                 ag.Model,
+			Slice:                 ag.Slice,
+			Role:                  ag.Role,
+			WritePaths:            cloneStrings(ag.WritePaths),
+			MaxChangesets:         ag.MaxChangesets,
+			MaxTurns:              ag.MaxTurns,
+			Prompt:                ag.Prompt,
+			PromptFile:            ag.PromptFile,
+			AllowUntrustedTrigger: ag.AllowUntrustedEvent,
+			Env:                   cloneStringMap(ag.Env),
+			Image:                 ag.Image,
+			AllowedHosts:          cloneStrings(ag.AllowedHosts),
+		}
+		if ag.WarmCache != nil {
+			v := *ag.WarmCache
+			pbAg.WarmCache = &v
+		}
+		out.Agent = pbAg
+	}
 	return out
 }
 
@@ -196,6 +251,7 @@ func bashActionToProto(b *automationspec.BashAction) *configv1.BashAction {
 		Size:             b.Size,
 		Checkout:         b.Checkout,
 		Include:          cloneStrings(b.Include),
+		Exclude:          cloneStrings(b.Exclude),
 		WorkingDir:       b.WorkingDir,
 		Env:              cloneStringMap(b.Env),
 		RunsOn:           cloneStrings(b.RunsOn),
@@ -380,6 +436,8 @@ func mergeStrategyToProto(s mergerules.Strategy) configv1.MergeStrategy {
 		return configv1.MergeStrategy_MERGE_STRATEGY_NEWEST
 	case mergerules.Ours:
 		return configv1.MergeStrategy_MERGE_STRATEGY_OURS
+	case mergerules.LWW:
+		return configv1.MergeStrategy_MERGE_STRATEGY_LWW
 	case mergerules.Recheck:
 		return configv1.MergeStrategy_MERGE_STRATEGY_RECHECK
 	case mergerules.Regenerate:
@@ -433,6 +491,124 @@ func SliceManifestToProto(f *slicemanifest.File) *configv1.SliceManifestFile {
 			OpenPullRequests:    f.Mirror.OpenPullRequests,
 			PrIdentity:          f.Mirror.PRIdentity,
 			RequireUserIdentity: f.Mirror.RequireUserIdentity,
+		}
+	}
+	return out
+}
+
+// CacheToProto converts a parsed cachecfg.File to its canonical protobuf representation.
+func CacheToProto(f *cachecfg.File) *configv1.CacheFile {
+	if f == nil {
+		return nil
+	}
+	out := &configv1.CacheFile{
+		Version: int32(f.Version),
+		Dir:     f.Dir,
+	}
+	if len(f.Mounts) > 0 {
+		out.Mounts = make([]*configv1.CacheMount, 0, len(f.Mounts))
+		for _, m := range f.Mounts {
+			writeOn := make([]string, 0, len(m.WriteOn))
+			for _, w := range m.WriteOn {
+				writeOn = append(writeOn, string(w))
+			}
+			out.Mounts = append(out.Mounts, &configv1.CacheMount{
+				Name:             m.Name,
+				MountPath:        m.MountPath,
+				Key:              m.Key,
+				FallbackKeys:     cloneStrings(m.FallbackKeys),
+				RetentionSeconds: int64(m.Retention.Seconds()),
+				MaxSnapshots:     int32(m.MaxSnapshots),
+				WriteOn:          writeOn,
+			})
+		}
+	}
+	return out
+}
+
+// OwnersSectionToProto converts a parsed owners.File to its ConfigFile OwnersSection representation.
+func OwnersSectionToProto(f *owners.File) *configv1.OwnersSection {
+	if f == nil {
+		return nil
+	}
+	pb := OwnersToProto(f)
+	return &configv1.OwnersSection{
+		Rules:                       pb.GetOwners(),
+		RequireHumanReviewForAgents: pb.GetRequireHumanReviewForAgents(),
+		ProtectAgentHarness:         pb.GetProtectAgentHarness(),
+	}
+}
+
+// MergeSectionToProto converts a parsed mergerules.File to its ConfigFile MergeSection representation.
+func MergeSectionToProto(f *mergerules.File) *configv1.MergeSection {
+	if f == nil {
+		return nil
+	}
+	pb := MergeToProto(f)
+	return &configv1.MergeSection{
+		MergeOnSubmit: pb.MergeOnSubmit,
+		Rules:         pb.GetRules(),
+	}
+}
+
+// CacheSectionToProto converts a parsed cachecfg.File to its ConfigFile CacheSection representation.
+func CacheSectionToProto(f *cachecfg.File) *configv1.CacheSection {
+	if f == nil {
+		return nil
+	}
+	pb := CacheToProto(f)
+	return &configv1.CacheSection{
+		Mounts: pb.GetMounts(),
+	}
+}
+
+// AgentSectionToProto converts a parsed agentconfig.File to its ConfigFile AgentSection representation.
+func AgentSectionToProto(f *agentconfig.File) *configv1.AgentSection {
+	if f == nil {
+		return nil
+	}
+	pb := AgentToProto(f)
+	return &configv1.AgentSection{
+		Guides:    pb.GetGuides(),
+		Ignore:    pb.GetIgnore(),
+		Verify:    pb.GetVerify(),
+		Skills:    pb.GetSkills(),
+		Mcp:       pb.GetMcp(),
+		Harnesses: pb.GetHarnesses(),
+	}
+}
+
+// SchemasSectionToProto converts a parsed fileschema.Config to its ConfigFile SchemasSection representation.
+func SchemasSectionToProto(c *fileschema.Config) *configv1.SchemasSection {
+	if c == nil {
+		return nil
+	}
+	out := &configv1.SchemasSection{}
+	if len(c.Rules) > 0 {
+		out.Rules = make([]*configv1.FileSchemaRule, 0, len(c.Rules))
+		for _, r := range c.Rules {
+			out.Rules = append(out.Rules, &configv1.FileSchemaRule{
+				Paths:             cloneStrings(r.Paths),
+				Schema:            r.Schema,
+				FrontmatterSchema: r.FrontmatterSchema,
+			})
+		}
+	}
+	return out
+}
+
+func servicesToProto(services map[string]checks.Service) map[string]*configv1.ServiceSpec {
+	if len(services) == 0 {
+		return nil
+	}
+	out := make(map[string]*configv1.ServiceSpec, len(services))
+	for name, svc := range services {
+		out[name] = &configv1.ServiceSpec{
+			Image:          svc.Image,
+			Env:            cloneStringMap(svc.Env),
+			Ready:          svc.Ready,
+			ReadyTimeoutMs: svc.ReadyTimeout.Milliseconds(),
+			Memory:         svc.Memory,
 		}
 	}
 	return out

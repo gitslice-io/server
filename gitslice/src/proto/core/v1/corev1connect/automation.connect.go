@@ -50,6 +50,9 @@ const (
 	// AutomationServiceListAutomationRunLogsProcedure is the fully-qualified name of the
 	// AutomationService's ListAutomationRunLogs RPC.
 	AutomationServiceListAutomationRunLogsProcedure = "/gitslice.core.v1.AutomationService/ListAutomationRunLogs"
+	// AutomationServiceListAutomationRunArtifactsProcedure is the fully-qualified name of the
+	// AutomationService's ListAutomationRunArtifacts RPC.
+	AutomationServiceListAutomationRunArtifactsProcedure = "/gitslice.core.v1.AutomationService/ListAutomationRunArtifacts"
 	// AutomationServiceRunAutomationProcedure is the fully-qualified name of the AutomationService's
 	// RunAutomation RPC.
 	AutomationServiceRunAutomationProcedure = "/gitslice.core.v1.AutomationService/RunAutomation"
@@ -62,6 +65,15 @@ const (
 	// AutomationServiceInspectAutomationTemplateProcedure is the fully-qualified name of the
 	// AutomationService's InspectAutomationTemplate RPC.
 	AutomationServiceInspectAutomationTemplateProcedure = "/gitslice.core.v1.AutomationService/InspectAutomationTemplate"
+	// AutomationServiceApproveAutomationSliceBindingProcedure is the fully-qualified name of the
+	// AutomationService's ApproveAutomationSliceBinding RPC.
+	AutomationServiceApproveAutomationSliceBindingProcedure = "/gitslice.core.v1.AutomationService/ApproveAutomationSliceBinding"
+	// AutomationServiceRevokeAutomationSliceBindingProcedure is the fully-qualified name of the
+	// AutomationService's RevokeAutomationSliceBinding RPC.
+	AutomationServiceRevokeAutomationSliceBindingProcedure = "/gitslice.core.v1.AutomationService/RevokeAutomationSliceBinding"
+	// AutomationServiceListAutomationSliceBindingsProcedure is the fully-qualified name of the
+	// AutomationService's ListAutomationSliceBindings RPC.
+	AutomationServiceListAutomationSliceBindingsProcedure = "/gitslice.core.v1.AutomationService/ListAutomationSliceBindings"
 	// AutomationRunServiceStartRunProcedure is the fully-qualified name of the AutomationRunService's
 	// StartRun RPC.
 	AutomationRunServiceStartRunProcedure = "/gitslice.core.v1.AutomationRunService/StartRun"
@@ -118,6 +130,9 @@ type AutomationServiceClient interface {
 	ListAutomationRuns(context.Context, *connect.Request[v1.ListAutomationRunsRequest]) (*connect.Response[v1.ListAutomationRunsResponse], error)
 	GetAutomationRun(context.Context, *connect.Request[v1.GetAutomationRunRequest]) (*connect.Response[v1.AutomationRun], error)
 	ListAutomationRunLogs(context.Context, *connect.Request[v1.ListAutomationRunLogsRequest]) (*connect.Response[v1.ListAutomationRunLogsResponse], error)
+	// ListAutomationRunArtifacts returns downloadable CI artifacts produced by an
+	// automation run (or its parent pipeline run).
+	ListAutomationRunArtifacts(context.Context, *connect.Request[v1.ListAutomationRunArtifactsRequest]) (*connect.Response[v1.ListAutomationRunArtifactsResponse], error)
 	// RunAutomation starts an automation that listens for "manual", at the head
 	// of a ref, optionally about a changeset.
 	RunAutomation(context.Context, *connect.Request[v1.RunAutomationRequest]) (*connect.Response[v1.AutomationRun], error)
@@ -128,6 +143,16 @@ type AutomationServiceClient interface {
 	// (/<account>/<folder>/<name>[@<tag>|@sha256:...]) and returns its inputs,
 	// secret slots, network requirements, commit, and available immutable tags.
 	InspectAutomationTemplate(context.Context, *connect.Request[v1.InspectAutomationTemplateRequest]) (*connect.Response[v1.InspectAutomationTemplateResponse], error)
+	// ApproveAutomationSliceBinding records an explicit account-admin grant
+	// authorizing a cross-folder slice-bound workflow at the target slice's
+	// current definition version and normalized checkout scope hash.
+	ApproveAutomationSliceBinding(context.Context, *connect.Request[v1.ApproveAutomationSliceBindingRequest]) (*connect.Response[v1.AutomationSliceBindingGrant], error)
+	// RevokeAutomationSliceBinding revokes one or more active slice binding
+	// grants for an automation (account admins only).
+	RevokeAutomationSliceBinding(context.Context, *connect.Request[v1.RevokeAutomationSliceBindingRequest]) (*connect.Response[v1.RevokeAutomationSliceBindingResponse], error)
+	// ListAutomationSliceBindings lists slice binding execution grants for an
+	// account (optionally filtered by automation_id or target_slice).
+	ListAutomationSliceBindings(context.Context, *connect.Request[v1.ListAutomationSliceBindingsRequest]) (*connect.Response[v1.ListAutomationSliceBindingsResponse], error)
 }
 
 // NewAutomationServiceClient constructs a client for the gitslice.core.v1.AutomationService
@@ -171,6 +196,12 @@ func NewAutomationServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithSchema(automationServiceMethods.ByName("ListAutomationRunLogs")),
 			connect.WithClientOptions(opts...),
 		),
+		listAutomationRunArtifacts: connect.NewClient[v1.ListAutomationRunArtifactsRequest, v1.ListAutomationRunArtifactsResponse](
+			httpClient,
+			baseURL+AutomationServiceListAutomationRunArtifactsProcedure,
+			connect.WithSchema(automationServiceMethods.ByName("ListAutomationRunArtifacts")),
+			connect.WithClientOptions(opts...),
+		),
 		runAutomation: connect.NewClient[v1.RunAutomationRequest, v1.AutomationRun](
 			httpClient,
 			baseURL+AutomationServiceRunAutomationProcedure,
@@ -195,20 +226,42 @@ func NewAutomationServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithSchema(automationServiceMethods.ByName("InspectAutomationTemplate")),
 			connect.WithClientOptions(opts...),
 		),
+		approveAutomationSliceBinding: connect.NewClient[v1.ApproveAutomationSliceBindingRequest, v1.AutomationSliceBindingGrant](
+			httpClient,
+			baseURL+AutomationServiceApproveAutomationSliceBindingProcedure,
+			connect.WithSchema(automationServiceMethods.ByName("ApproveAutomationSliceBinding")),
+			connect.WithClientOptions(opts...),
+		),
+		revokeAutomationSliceBinding: connect.NewClient[v1.RevokeAutomationSliceBindingRequest, v1.RevokeAutomationSliceBindingResponse](
+			httpClient,
+			baseURL+AutomationServiceRevokeAutomationSliceBindingProcedure,
+			connect.WithSchema(automationServiceMethods.ByName("RevokeAutomationSliceBinding")),
+			connect.WithClientOptions(opts...),
+		),
+		listAutomationSliceBindings: connect.NewClient[v1.ListAutomationSliceBindingsRequest, v1.ListAutomationSliceBindingsResponse](
+			httpClient,
+			baseURL+AutomationServiceListAutomationSliceBindingsProcedure,
+			connect.WithSchema(automationServiceMethods.ByName("ListAutomationSliceBindings")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // automationServiceClient implements AutomationServiceClient.
 type automationServiceClient struct {
-	getFolderPolicy           *connect.Client[v1.GetFolderPolicyRequest, v1.FolderPolicyResponse]
-	listAutomations           *connect.Client[v1.ListAutomationsRequest, v1.ListAutomationsResponse]
-	listAutomationRuns        *connect.Client[v1.ListAutomationRunsRequest, v1.ListAutomationRunsResponse]
-	getAutomationRun          *connect.Client[v1.GetAutomationRunRequest, v1.AutomationRun]
-	listAutomationRunLogs     *connect.Client[v1.ListAutomationRunLogsRequest, v1.ListAutomationRunLogsResponse]
-	runAutomation             *connect.Client[v1.RunAutomationRequest, v1.AutomationRun]
-	rerunAutomationRun        *connect.Client[v1.RerunAutomationRunRequest, v1.AutomationRun]
-	cancelAutomationRun       *connect.Client[v1.CancelAutomationRunRequest, v1.AutomationRun]
-	inspectAutomationTemplate *connect.Client[v1.InspectAutomationTemplateRequest, v1.InspectAutomationTemplateResponse]
+	getFolderPolicy               *connect.Client[v1.GetFolderPolicyRequest, v1.FolderPolicyResponse]
+	listAutomations               *connect.Client[v1.ListAutomationsRequest, v1.ListAutomationsResponse]
+	listAutomationRuns            *connect.Client[v1.ListAutomationRunsRequest, v1.ListAutomationRunsResponse]
+	getAutomationRun              *connect.Client[v1.GetAutomationRunRequest, v1.AutomationRun]
+	listAutomationRunLogs         *connect.Client[v1.ListAutomationRunLogsRequest, v1.ListAutomationRunLogsResponse]
+	listAutomationRunArtifacts    *connect.Client[v1.ListAutomationRunArtifactsRequest, v1.ListAutomationRunArtifactsResponse]
+	runAutomation                 *connect.Client[v1.RunAutomationRequest, v1.AutomationRun]
+	rerunAutomationRun            *connect.Client[v1.RerunAutomationRunRequest, v1.AutomationRun]
+	cancelAutomationRun           *connect.Client[v1.CancelAutomationRunRequest, v1.AutomationRun]
+	inspectAutomationTemplate     *connect.Client[v1.InspectAutomationTemplateRequest, v1.InspectAutomationTemplateResponse]
+	approveAutomationSliceBinding *connect.Client[v1.ApproveAutomationSliceBindingRequest, v1.AutomationSliceBindingGrant]
+	revokeAutomationSliceBinding  *connect.Client[v1.RevokeAutomationSliceBindingRequest, v1.RevokeAutomationSliceBindingResponse]
+	listAutomationSliceBindings   *connect.Client[v1.ListAutomationSliceBindingsRequest, v1.ListAutomationSliceBindingsResponse]
 }
 
 // GetFolderPolicy calls gitslice.core.v1.AutomationService.GetFolderPolicy.
@@ -236,6 +289,11 @@ func (c *automationServiceClient) ListAutomationRunLogs(ctx context.Context, req
 	return c.listAutomationRunLogs.CallUnary(ctx, req)
 }
 
+// ListAutomationRunArtifacts calls gitslice.core.v1.AutomationService.ListAutomationRunArtifacts.
+func (c *automationServiceClient) ListAutomationRunArtifacts(ctx context.Context, req *connect.Request[v1.ListAutomationRunArtifactsRequest]) (*connect.Response[v1.ListAutomationRunArtifactsResponse], error) {
+	return c.listAutomationRunArtifacts.CallUnary(ctx, req)
+}
+
 // RunAutomation calls gitslice.core.v1.AutomationService.RunAutomation.
 func (c *automationServiceClient) RunAutomation(ctx context.Context, req *connect.Request[v1.RunAutomationRequest]) (*connect.Response[v1.AutomationRun], error) {
 	return c.runAutomation.CallUnary(ctx, req)
@@ -256,6 +314,23 @@ func (c *automationServiceClient) InspectAutomationTemplate(ctx context.Context,
 	return c.inspectAutomationTemplate.CallUnary(ctx, req)
 }
 
+// ApproveAutomationSliceBinding calls
+// gitslice.core.v1.AutomationService.ApproveAutomationSliceBinding.
+func (c *automationServiceClient) ApproveAutomationSliceBinding(ctx context.Context, req *connect.Request[v1.ApproveAutomationSliceBindingRequest]) (*connect.Response[v1.AutomationSliceBindingGrant], error) {
+	return c.approveAutomationSliceBinding.CallUnary(ctx, req)
+}
+
+// RevokeAutomationSliceBinding calls
+// gitslice.core.v1.AutomationService.RevokeAutomationSliceBinding.
+func (c *automationServiceClient) RevokeAutomationSliceBinding(ctx context.Context, req *connect.Request[v1.RevokeAutomationSliceBindingRequest]) (*connect.Response[v1.RevokeAutomationSliceBindingResponse], error) {
+	return c.revokeAutomationSliceBinding.CallUnary(ctx, req)
+}
+
+// ListAutomationSliceBindings calls gitslice.core.v1.AutomationService.ListAutomationSliceBindings.
+func (c *automationServiceClient) ListAutomationSliceBindings(ctx context.Context, req *connect.Request[v1.ListAutomationSliceBindingsRequest]) (*connect.Response[v1.ListAutomationSliceBindingsResponse], error) {
+	return c.listAutomationSliceBindings.CallUnary(ctx, req)
+}
+
 // AutomationServiceHandler is an implementation of the gitslice.core.v1.AutomationService service.
 type AutomationServiceHandler interface {
 	// GetFolderPolicy returns the effective folder policy at a canonical folder:
@@ -268,6 +343,9 @@ type AutomationServiceHandler interface {
 	ListAutomationRuns(context.Context, *connect.Request[v1.ListAutomationRunsRequest]) (*connect.Response[v1.ListAutomationRunsResponse], error)
 	GetAutomationRun(context.Context, *connect.Request[v1.GetAutomationRunRequest]) (*connect.Response[v1.AutomationRun], error)
 	ListAutomationRunLogs(context.Context, *connect.Request[v1.ListAutomationRunLogsRequest]) (*connect.Response[v1.ListAutomationRunLogsResponse], error)
+	// ListAutomationRunArtifacts returns downloadable CI artifacts produced by an
+	// automation run (or its parent pipeline run).
+	ListAutomationRunArtifacts(context.Context, *connect.Request[v1.ListAutomationRunArtifactsRequest]) (*connect.Response[v1.ListAutomationRunArtifactsResponse], error)
 	// RunAutomation starts an automation that listens for "manual", at the head
 	// of a ref, optionally about a changeset.
 	RunAutomation(context.Context, *connect.Request[v1.RunAutomationRequest]) (*connect.Response[v1.AutomationRun], error)
@@ -278,6 +356,16 @@ type AutomationServiceHandler interface {
 	// (/<account>/<folder>/<name>[@<tag>|@sha256:...]) and returns its inputs,
 	// secret slots, network requirements, commit, and available immutable tags.
 	InspectAutomationTemplate(context.Context, *connect.Request[v1.InspectAutomationTemplateRequest]) (*connect.Response[v1.InspectAutomationTemplateResponse], error)
+	// ApproveAutomationSliceBinding records an explicit account-admin grant
+	// authorizing a cross-folder slice-bound workflow at the target slice's
+	// current definition version and normalized checkout scope hash.
+	ApproveAutomationSliceBinding(context.Context, *connect.Request[v1.ApproveAutomationSliceBindingRequest]) (*connect.Response[v1.AutomationSliceBindingGrant], error)
+	// RevokeAutomationSliceBinding revokes one or more active slice binding
+	// grants for an automation (account admins only).
+	RevokeAutomationSliceBinding(context.Context, *connect.Request[v1.RevokeAutomationSliceBindingRequest]) (*connect.Response[v1.RevokeAutomationSliceBindingResponse], error)
+	// ListAutomationSliceBindings lists slice binding execution grants for an
+	// account (optionally filtered by automation_id or target_slice).
+	ListAutomationSliceBindings(context.Context, *connect.Request[v1.ListAutomationSliceBindingsRequest]) (*connect.Response[v1.ListAutomationSliceBindingsResponse], error)
 }
 
 // NewAutomationServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -317,6 +405,12 @@ func NewAutomationServiceHandler(svc AutomationServiceHandler, opts ...connect.H
 		connect.WithSchema(automationServiceMethods.ByName("ListAutomationRunLogs")),
 		connect.WithHandlerOptions(opts...),
 	)
+	automationServiceListAutomationRunArtifactsHandler := connect.NewUnaryHandler(
+		AutomationServiceListAutomationRunArtifactsProcedure,
+		svc.ListAutomationRunArtifacts,
+		connect.WithSchema(automationServiceMethods.ByName("ListAutomationRunArtifacts")),
+		connect.WithHandlerOptions(opts...),
+	)
 	automationServiceRunAutomationHandler := connect.NewUnaryHandler(
 		AutomationServiceRunAutomationProcedure,
 		svc.RunAutomation,
@@ -341,6 +435,24 @@ func NewAutomationServiceHandler(svc AutomationServiceHandler, opts ...connect.H
 		connect.WithSchema(automationServiceMethods.ByName("InspectAutomationTemplate")),
 		connect.WithHandlerOptions(opts...),
 	)
+	automationServiceApproveAutomationSliceBindingHandler := connect.NewUnaryHandler(
+		AutomationServiceApproveAutomationSliceBindingProcedure,
+		svc.ApproveAutomationSliceBinding,
+		connect.WithSchema(automationServiceMethods.ByName("ApproveAutomationSliceBinding")),
+		connect.WithHandlerOptions(opts...),
+	)
+	automationServiceRevokeAutomationSliceBindingHandler := connect.NewUnaryHandler(
+		AutomationServiceRevokeAutomationSliceBindingProcedure,
+		svc.RevokeAutomationSliceBinding,
+		connect.WithSchema(automationServiceMethods.ByName("RevokeAutomationSliceBinding")),
+		connect.WithHandlerOptions(opts...),
+	)
+	automationServiceListAutomationSliceBindingsHandler := connect.NewUnaryHandler(
+		AutomationServiceListAutomationSliceBindingsProcedure,
+		svc.ListAutomationSliceBindings,
+		connect.WithSchema(automationServiceMethods.ByName("ListAutomationSliceBindings")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/gitslice.core.v1.AutomationService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AutomationServiceGetFolderPolicyProcedure:
@@ -353,6 +465,8 @@ func NewAutomationServiceHandler(svc AutomationServiceHandler, opts ...connect.H
 			automationServiceGetAutomationRunHandler.ServeHTTP(w, r)
 		case AutomationServiceListAutomationRunLogsProcedure:
 			automationServiceListAutomationRunLogsHandler.ServeHTTP(w, r)
+		case AutomationServiceListAutomationRunArtifactsProcedure:
+			automationServiceListAutomationRunArtifactsHandler.ServeHTTP(w, r)
 		case AutomationServiceRunAutomationProcedure:
 			automationServiceRunAutomationHandler.ServeHTTP(w, r)
 		case AutomationServiceRerunAutomationRunProcedure:
@@ -361,6 +475,12 @@ func NewAutomationServiceHandler(svc AutomationServiceHandler, opts ...connect.H
 			automationServiceCancelAutomationRunHandler.ServeHTTP(w, r)
 		case AutomationServiceInspectAutomationTemplateProcedure:
 			automationServiceInspectAutomationTemplateHandler.ServeHTTP(w, r)
+		case AutomationServiceApproveAutomationSliceBindingProcedure:
+			automationServiceApproveAutomationSliceBindingHandler.ServeHTTP(w, r)
+		case AutomationServiceRevokeAutomationSliceBindingProcedure:
+			automationServiceRevokeAutomationSliceBindingHandler.ServeHTTP(w, r)
+		case AutomationServiceListAutomationSliceBindingsProcedure:
+			automationServiceListAutomationSliceBindingsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -390,6 +510,10 @@ func (UnimplementedAutomationServiceHandler) ListAutomationRunLogs(context.Conte
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.ListAutomationRunLogs is not implemented"))
 }
 
+func (UnimplementedAutomationServiceHandler) ListAutomationRunArtifacts(context.Context, *connect.Request[v1.ListAutomationRunArtifactsRequest]) (*connect.Response[v1.ListAutomationRunArtifactsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.ListAutomationRunArtifacts is not implemented"))
+}
+
 func (UnimplementedAutomationServiceHandler) RunAutomation(context.Context, *connect.Request[v1.RunAutomationRequest]) (*connect.Response[v1.AutomationRun], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.RunAutomation is not implemented"))
 }
@@ -404,6 +528,18 @@ func (UnimplementedAutomationServiceHandler) CancelAutomationRun(context.Context
 
 func (UnimplementedAutomationServiceHandler) InspectAutomationTemplate(context.Context, *connect.Request[v1.InspectAutomationTemplateRequest]) (*connect.Response[v1.InspectAutomationTemplateResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.InspectAutomationTemplate is not implemented"))
+}
+
+func (UnimplementedAutomationServiceHandler) ApproveAutomationSliceBinding(context.Context, *connect.Request[v1.ApproveAutomationSliceBindingRequest]) (*connect.Response[v1.AutomationSliceBindingGrant], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.ApproveAutomationSliceBinding is not implemented"))
+}
+
+func (UnimplementedAutomationServiceHandler) RevokeAutomationSliceBinding(context.Context, *connect.Request[v1.RevokeAutomationSliceBindingRequest]) (*connect.Response[v1.RevokeAutomationSliceBindingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.RevokeAutomationSliceBinding is not implemented"))
+}
+
+func (UnimplementedAutomationServiceHandler) ListAutomationSliceBindings(context.Context, *connect.Request[v1.ListAutomationSliceBindingsRequest]) (*connect.Response[v1.ListAutomationSliceBindingsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.AutomationService.ListAutomationSliceBindings is not implemented"))
 }
 
 // AutomationRunServiceClient is a client for the gitslice.core.v1.AutomationRunService service.

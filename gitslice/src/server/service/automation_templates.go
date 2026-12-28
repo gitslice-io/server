@@ -80,7 +80,7 @@ func (l *sliceTemplateLookup) ResolveTemplateTree(ctx context.Context, callerAcc
 
 	switch ref.PinKind {
 	case "":
-		// Same-account live reference: use caller's tree/commit when provided, else head of refs/global/main.
+		// Same-account live reference: use caller's tree/commit when provided, else head of the account's target ref.
 		if callerRootTreeID != "" {
 			return &automations.ResolvedTemplateTree{
 				CommitID:      callerCommitID,
@@ -89,7 +89,11 @@ func (l *sliceTemplateLookup) ResolveTemplateTree(ctx context.Context, callerAcc
 				AvailableTags: tagNames,
 			}, nil
 		}
-		head, err := l.Repository.GetRef(ctx, automations.DefaultRef)
+		targetRef := automations.DefaultRef
+		if resolved, rerr := resolveAccountTargetRef(ctx, l.Auth, ref.Account, ""); rerr == nil && resolved != "" {
+			targetRef = resolved
+		}
+		head, err := l.Repository.GetRef(ctx, targetRef)
 		if err != nil {
 			return nil, err
 		}
@@ -100,7 +104,7 @@ func (l *sliceTemplateLookup) ResolveTemplateTree(ctx context.Context, callerAcc
 		return &automations.ResolvedTemplateTree{
 			CommitID:      head.GetCommitId(),
 			RootTreeID:    treeID,
-			ResolvedRef:   automations.DefaultRef,
+			ResolvedRef:   targetRef,
 			AvailableTags: tagNames,
 		}, nil
 

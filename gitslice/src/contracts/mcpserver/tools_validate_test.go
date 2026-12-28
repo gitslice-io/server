@@ -3,7 +3,6 @@ package mcpserver
 import (
 	"context"
 	"testing"
-	"time"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
@@ -11,18 +10,15 @@ import (
 func TestValidateChangeset_DryRunConfigsAndActionCheckRejected(t *testing.T) {
 	f := newFakeChangesetMCP()
 	f.commitFiles["commit-head"] = map[string][]byte{
-		"/acme/app/.gitslice/automations.yaml": []byte("version: 1\nautomations:\n  unit:\n    on: [changeset.created, changeset.updated]\n    required: true\n    action:\n      bash:\n        run: go test ./...\n"),
+		"/acme/app/.gitslice/config.yaml": []byte("version: 1\nautomations:\n  unit:\n    on: [changeset.created, changeset.updated]\n    required: true\n    action:\n      bash:\n        run: go test ./...\n"),
 	}
 	b := f.backend()
 
-	// 1. Valid automations.yaml, hooks.yaml, owners.yaml, merge.yaml, agent.yaml dry-run.
+	// 1. Valid unified .gitslice/config.yaml and split automation dry-run.
 	validRes, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
 		"edits": []map[string]any{
-			{"op": "write", "path": ".gitslice/automations.yaml", "content": "version: 1\nautomations:\n  unit:\n    on: [changeset.created, changeset.updated]\n    required: true\n    action:\n      bash:\n        run: go test ./...\n"},
-			{"op": "write", "path": ".gitslice/hooks.yaml", "content": "version: 1\nhooks:\n  - name: fmt\n    events: [pre-create]\n    run: gofmt -l .\n"},
-			{"op": "write", "path": ".gitslice/owners.yaml", "content": "version: 1\nowners:\n  - paths: ['**']\n    owners: ['alice']\n"},
-			{"op": "write", "path": ".gitslice/merge.yaml", "content": "version: 1\nrules:\n  - paths: ['go.sum']\n    merge: union\n"},
-			{"op": "write", "path": ".gitslice/agent.yaml", "content": "version: 1\nguides:\n  - AGENTS.md\n"},
+			{"op": "write", "path": ".gitslice/config.yaml", "content": "version: 1\nowners:\n  - paths: ['**']\n    owners: ['alice']\nmerge:\n  - paths: ['go.sum']\n    merge: union\nhooks:\n  - name: fmt\n    events: [pre-create]\n    run: gofmt -l .\nagent:\n  guides:\n    - AGENTS.md\nchecks:\n  unit:\n    run: go test ./...\n"},
+			{"op": "write", "path": ".gitslice/automations/deploy.yaml", "content": "version: 1\non: [changeset.submitted]\naction:\n  bash:\n    run: echo deploy\n"},
 		},
 	}))
 	if err != nil {
@@ -33,20 +29,66 @@ func TestValidateChangeset_DryRunConfigsAndActionCheckRejected(t *testing.T) {
 		t.Fatalf("expected valid dry_run, got %+v", out)
 	}
 	cfg := out["config_validation"].(map[string]any)
-	if cfg["valid"] != true || cfg["error_count"] != 0 || len(cfg["files"].([]map[string]any)) != 5 {
+	if cfg["valid"] != true || cfg["error_count"] != 0 || len(cfg["files"].([]map[string]any)) != 2 {
 		t.Fatalf("unexpected config_validation: %+v", cfg)
+	}
+	foundConfigKind := false
+	for _, fr := range cfg["files"].([]map[string]any) {
+		if fr["path"] == "/acme/app/.gitslice/config.yaml" && fr["kind"] == "config" && fr["valid"] == true {
+			foundConfigKind = true
+		}
+	}
+	if !foundConfigKind {
+		t.Fatalf("expected validated /acme/app/.gitslice/config.yaml with kind=config, got %+v", cfg["files"])
 	}
 	// Must never mutate server state or upload blobs.
 	if len(f.createCalls) != 0 || len(f.updateCalls) != 0 || len(f.uploadedBlobs) != 0 {
 		t.Fatalf("dry-run validate mutated state: creates=%d updates=%d blobs=%d", len(f.createCalls), len(f.updateCalls), len(f.uploadedBlobs))
 	}
 
-	// 2. Invalid automations.yaml via op: "patch" dry-run catches unknown field without mutating server state.
+	// 1b. Invalid unified .gitslice/config.yaml with unknown top-level key is caught.
+	badUnifiedRes, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
+		"edits": []map[string]any{
+			{"op": "write", "path": ".gitslice/config.yaml", "content": "version: 1\nbogus_section: true\n"},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("validateChangeset invalid config.yaml failed: %v", err)
+	}
+	out = badUnifiedRes.(map[string]any)
+	if out["valid"] != false {
+		t.Fatalf("expected valid=false for invalid config.yaml, got %+v", out)
+	}
+	cfg = out["config_validation"].(map[string]any)
+	issues := cfg["issues"].([]map[string]any)
+	if len(issues) == 0 || issues[0]["code"] != "unknown_field" || issues[0]["kind"] != "config" {
+		t.Fatalf("expected unknown_field issue on config.yaml, got %+v", issues)
+	}
+
+	// 1c. Legacy standalone .gitslice/owners.yaml is rejected as unsupported_config.
+	legacyStandaloneRes, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
+		"edits": []map[string]any{
+			{"op": "write", "path": ".gitslice/owners.yaml", "content": "version: 1\nowners:\n  - paths: ['**']\n    owners: ['alice']\n"},
+		},
+	}))
+	if err != nil {
+		t.Fatalf("validateChangeset legacy owners.yaml failed: %v", err)
+	}
+	out = legacyStandaloneRes.(map[string]any)
+	if out["valid"] != false {
+		t.Fatalf("expected valid=false for legacy owners.yaml, got %+v", out)
+	}
+	legacyStandaloneIssues := out["config_validation"].(map[string]any)["issues"].([]map[string]any)
+	if len(legacyStandaloneIssues) == 0 || legacyStandaloneIssues[0]["code"] != "unsupported_config" {
+		t.Fatalf("expected unsupported_config issue on legacy owners.yaml, got %+v", legacyStandaloneIssues)
+	}
+
+	// 2. Invalid config.yaml via op: "patch" dry-run catches unknown field without mutating server state.
 	invalidRes, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
 		"edits": []map[string]any{
 			{
 				"op":   "patch",
-				"path": ".gitslice/automations.yaml",
+				"path": ".gitslice/config.yaml",
 				"replacements": []map[string]any{
 					{"old_text": "required: true", "new_text": "required: true\n    bogus_key: 123"},
 				},
@@ -58,26 +100,26 @@ func TestValidateChangeset_DryRunConfigsAndActionCheckRejected(t *testing.T) {
 	}
 	out = invalidRes.(map[string]any)
 	if out["valid"] != false {
-		t.Fatalf("expected valid=false for invalid automations.yaml, got %+v", out)
+		t.Fatalf("expected valid=false for invalid config.yaml, got %+v", out)
 	}
 	cfg = out["config_validation"].(map[string]any)
 	if cfg["valid"] != false || cfg["error_count"].(int) == 0 {
 		t.Fatalf("expected config_validation errors, got %+v", cfg)
 	}
-	issues := cfg["issues"].([]map[string]any)
-	if len(issues) == 0 || issues[0]["code"] != "unknown_field" || issues[0]["kind"] != "automations" {
-		t.Fatalf("expected unknown_field issue on automations.yaml, got %+v", issues)
+	issues = cfg["issues"].([]map[string]any)
+	if len(issues) == 0 || issues[0]["code"] != "unknown_field" || issues[0]["kind"] != "config" {
+		t.Fatalf("expected unknown_field issue on config.yaml, got %+v", issues)
 	}
 	if len(f.uploadedBlobs) != 0 {
 		t.Fatalf("dry-run patch must not upload blobs")
 	}
 
-	// 3. Removed action.check in automations.yaml is rejected as unknown_field.
+	// 3. Removed action.check in config.yaml is rejected as unknown_field.
 	legacyRes, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
 		"edits": []map[string]any{
 			{
 				"op":      "write",
-				"path":    ".gitslice/automations.yaml",
+				"path":    ".gitslice/config.yaml",
 				"content": "version: 1\nautomations:\n  ci:\n    on:\n      - changeset.updated\n    action:\n      check: [nonexistent_check]\n",
 			},
 		},
@@ -115,18 +157,9 @@ func TestValidateChangeset_PathBoundsOverlapsAndEditErrors(t *testing.T) {
 			AffectedPaths: []string{"/acme/app/src/main.go"},
 		},
 	}
-	f.intents = []*corev1.PathIntent{
-		{
-			Id:        "int_abc123",
-			Username:  "carol",
-			Pattern:   "/acme/app/src/**",
-			Message:   "Working on src refactor",
-			ExpiresAt: time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
-		},
-	}
 	b := f.backend()
 
-	// 1. Out-of-slice path + overlap against open changeset and active path intent.
+	// 1. Out-of-slice path + overlap against open draft changeset.
 	res, err := b.validateChangeset(context.Background(), mustMarshalArgs(t, map[string]any{
 		"edits": []map[string]any{
 			{"op": "write", "path": "src/main.go", "content": "package main\nfunc main() {}\n"},
@@ -149,15 +182,11 @@ func TestValidateChangeset_PathBoundsOverlapsAndEditErrors(t *testing.T) {
 		t.Fatalf("unexpected path_bounds violations: %+v", violations)
 	}
 	overlaps := out["overlaps"].([]map[string]any)
-	if len(overlaps) != 2 {
-		t.Fatalf("expected 2 overlaps (intent + changeset), got %d: %+v", len(overlaps), overlaps)
+	if len(overlaps) != 1 {
+		t.Fatalf("expected 1 overlap (draft changeset), got %d: %+v", len(overlaps), overlaps)
 	}
-	kinds := map[string]bool{}
-	for _, ov := range overlaps {
-		kinds[ov["kind"].(string)] = true
-	}
-	if !kinds["intent"] || !kinds["changeset"] {
-		t.Fatalf("expected both intent and changeset overlaps, got %+v", overlaps)
+	if overlaps[0]["kind"] != "changeset" || overlaps[0]["id"] != "cs_other9999999" {
+		t.Fatalf("unexpected overlap entry: %+v", overlaps[0])
 	}
 
 	// 2. Dry-run patch mismatch records edit_errors and still reports overlaps.
@@ -177,7 +206,7 @@ func TestValidateChangeset_PathBoundsOverlapsAndEditErrors(t *testing.T) {
 	if len(editErrs) != 1 || editErrs[0]["code"] != "patch_not_found" {
 		t.Fatalf("expected patch_not_found in edit_errors, got %+v", editErrs)
 	}
-	if len(out["overlaps"].([]map[string]any)) != 2 {
+	if len(out["overlaps"].([]map[string]any)) != 1 {
 		t.Fatalf("expected overlaps even when dry-run patch failed, got %+v", out["overlaps"])
 	}
 }
@@ -185,8 +214,8 @@ func TestValidateChangeset_PathBoundsOverlapsAndEditErrors(t *testing.T) {
 func TestValidateChangeset_ExistingChangesetReadinessAndOverlayDryRun(t *testing.T) {
 	f := newFakeChangesetMCP()
 	f.treeFiles["tree-ps1"] = map[string][]byte{
-		"/acme/app/.gitslice/automations.yaml": []byte("version: 1\nautomations:\n  unit:\n    on: [changeset.created, changeset.updated]\n    required: true\n    action:\n      bash:\n        run: go test ./...\n"),
-		"/acme/app/main.go":                    []byte("package main\n"),
+		"/acme/app/.gitslice/config.yaml": []byte("version: 1\nautomations:\n  unit:\n    on: [changeset.created, changeset.updated]\n    required: true\n    action:\n      bash:\n        run: go test ./...\n"),
+		"/acme/app/main.go":               []byte("package main\n"),
 	}
 	cs := &corev1.Changeset{
 		Id:                  "cs_existing1234",
@@ -196,7 +225,7 @@ func TestValidateChangeset_ExistingChangesetReadinessAndOverlayDryRun(t *testing
 		Status:              "draft",
 		CurrentPatchsetId:   "ps_1",
 		SubmitBlockedReason: `required check "lint" has no result`,
-		AffectedPaths:       []string{"/acme/app/.gitslice/automations.yaml", "/acme/app/main.go"},
+		AffectedPaths:       []string{"/acme/app/.gitslice/config.yaml", "/acme/app/main.go"},
 		ApprovalStatus: &corev1.ApprovalStatus{
 			Satisfied: false,
 			Requirements: []*corev1.ApprovalRequirement{{
@@ -212,9 +241,9 @@ func TestValidateChangeset_ExistingChangesetReadinessAndOverlayDryRun(t *testing
 			Number:       1,
 			BaseCommitId: "commit-head",
 			ResultTreeId: "tree-ps1",
-			ChangedPaths: []string{"/acme/app/.gitslice/automations.yaml", "/acme/app/main.go"},
+			ChangedPaths: []string{"/acme/app/.gitslice/config.yaml", "/acme/app/main.go"},
 			FileEdits: []*corev1.FileEdit{
-				{Op: "upsert", Path: "/acme/app/.gitslice/automations.yaml", BlobId: "b1"},
+				{Op: "upsert", Path: "/acme/app/.gitslice/config.yaml", BlobId: "b1"},
 				{Op: "upsert", Path: "/acme/app/main.go", BlobId: "b2"},
 			},
 			SubmitRequirements: &corev1.SubmitRequirements{
@@ -299,7 +328,7 @@ func TestValidateChangeset_ExistingChangesetReadinessAndOverlayDryRun(t *testing
 		"edits": []map[string]any{
 			{
 				"op":   "patch",
-				"path": ".gitslice/automations.yaml",
+				"path": ".gitslice/config.yaml",
 				"replacements": []map[string]any{
 					{"old_text": "required: true", "new_text": "unknown_flag: true"},
 				},

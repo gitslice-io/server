@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
@@ -18,7 +19,12 @@ func publishClusterSignal(ctx context.Context, bus clusterbus.Bus, sig clusterbu
 	if bus == nil {
 		return
 	}
-	if err := bus.Publish(ctx, sig); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if err := bus.Publish(pubCtx, sig); err != nil {
 		slog.Warn("cluster bus publish failed", "kind", sig.Kind, "target", sig.Target, "error", err)
 	}
 }
@@ -81,10 +87,42 @@ func (s *RunnerService) runClusterBus(ctx context.Context) {
 			if s.onCommitPublished != nil {
 				s.onCommitPublished(sig.Target)
 			}
-		case clusterbus.KindChangesetEvent, clusterbus.KindAutomationRun, clusterbus.KindNotification:
+		case clusterbus.KindChangesetEvent,
+			clusterbus.KindAutomationRun,
+			clusterbus.KindNotification,
+			clusterbus.KindSliceEvent,
+			clusterbus.KindRunnerEvent,
+			clusterbus.KindAccountAutomationEvent,
+			clusterbus.KindRunLog:
 			if s.watch != nil {
 				s.watch.HandleClusterSignal(sig)
 			}
+		case clusterbus.KindCLIReleaseReady:
+			if sig.Target == "" {
+				return
+			}
+			tag := sig.Target
+			runAsync(func(sigCtx context.Context) {
+				s.handleCLIReleaseReadySignal(sigCtx, tag)
+			})
+		case clusterbus.KindRunnerJobReady:
+			if s.hub == nil || sig.Target == "" || sig.Ref == "" || len(s.hub.OnlineDaemonIDs()) == 0 {
+				return
+			}
+			account := sig.Target
+			runID, action, _ := strings.Cut(sig.Ref, "|")
+			runAsync(func(sigCtx context.Context) {
+				s.deliverRunnerJobReadyLocal(sigCtx, account, runID, action)
+			})
+		case clusterbus.KindCancelAutomationRun:
+			if s.hub == nil || sig.Target == "" || sig.Ref == "" || len(s.hub.OnlineDaemonIDs()) == 0 {
+				return
+			}
+			account := sig.Target
+			runID, reason, _ := strings.Cut(sig.Ref, "|")
+			runAsync(func(sigCtx context.Context) {
+				s.deliverCancelAutomationRunLocal(sigCtx, account, runID, reason)
+			})
 		case clusterbus.KindBusReconnected:
 			if s.checkLogs != nil {
 				s.checkLogs.PublishAll(nil)

@@ -19,6 +19,15 @@ const (
 	EventChangesetAbandoned = automationspec.EventChangesetAbandoned
 	EventChangesetMirrored  = automationspec.EventChangesetMirrored
 	EventCheckRunCompleted  = automationspec.EventCheckRunCompleted
+	EventIssueCreated       = automationspec.EventIssueCreated
+	EventIssueUpdated       = automationspec.EventIssueUpdated
+	EventIssueCommented     = automationspec.EventIssueCommented
+	EventIssueLabeled       = automationspec.EventIssueLabeled
+	EventIssueAssigned      = automationspec.EventIssueAssigned
+	EventIssueClosed        = automationspec.EventIssueClosed
+	EventIssueReopened      = automationspec.EventIssueReopened
+	EventSchedule           = automationspec.EventSchedule
+	EventInboundWebhook     = automationspec.EventInboundWebhook
 	EventManual             = automationspec.EventManual
 )
 
@@ -32,7 +41,16 @@ func init() {
 		EventChangesetSubmitted != storage.EventChangesetSubmitted ||
 		EventChangesetAbandoned != storage.EventChangesetAbandoned ||
 		EventChangesetMirrored != storage.EventChangesetMirrored ||
-		EventCheckRunCompleted != storage.EventCheckRunCompleted {
+		EventCheckRunCompleted != storage.EventCheckRunCompleted ||
+		EventIssueCreated != storage.EventIssueCreated ||
+		EventIssueUpdated != storage.EventIssueUpdated ||
+		EventIssueCommented != storage.EventIssueCommented ||
+		EventIssueLabeled != storage.EventIssueLabeled ||
+		EventIssueAssigned != storage.EventIssueAssigned ||
+		EventIssueClosed != storage.EventIssueClosed ||
+		EventIssueReopened != storage.EventIssueReopened ||
+		EventSchedule != storage.EventSchedule ||
+		EventInboundWebhook != storage.EventInboundWebhook {
 		panic("automationspec event constants diverged from storage event constants")
 	}
 }
@@ -64,6 +82,18 @@ const (
 	ActionBash   = automationspec.ActionBash
 	ActionUses   = automationspec.ActionUses
 	ActionSteps  = automationspec.ActionSteps
+	ActionAgent  = automationspec.ActionAgent
+)
+
+// Folder-level Dockerfile and local CI policy constants.
+const (
+	DockerfileName           = automationspec.DockerfileName
+	LocalCIReview            = automationspec.LocalCIReview
+	LocalCITrusted           = automationspec.LocalCITrusted
+	LocalCIOff               = automationspec.LocalCIOff
+	SourceOriginChecks       = automationspec.SourceOriginChecks
+	SourceOriginAutomations  = automationspec.SourceOriginAutomations
+	SourceOriginWorkflowFile = automationspec.SourceOriginWorkflowFile
 )
 
 // Step execution conditions (if:).
@@ -140,25 +170,26 @@ const (
 
 // Bash limits.
 const (
-	DefaultBashTimeout   = automationspec.DefaultBashTimeout
-	MaxBashTimeout       = automationspec.MaxBashTimeout
-	MaxRunnerBashTimeout = automationspec.MaxRunnerBashTimeout
-	MaxInputs            = automationspec.MaxInputs
-	MaxInputValueBytes   = automationspec.MaxInputValueBytes
-	MaxConfirmBytes      = automationspec.MaxConfirmBytes
-	MaxDescriptionLen    = automationspec.MaxDescriptionLen
-	MaxBashRunBytes      = automationspec.MaxBashRunBytes
-	MaxBashCaches        = automationspec.MaxBashCaches
-	MaxBashCachePaths    = automationspec.MaxBashCachePaths
-	MaxBashCacheKeyLen   = automationspec.MaxBashCacheKeyLen
-	MaxBashRestoreKeys   = automationspec.MaxBashRestoreKeys
-	MaxRunsOnTargets     = automationspec.MaxRunsOnTargets
+	DefaultBashTimeout        = automationspec.DefaultBashTimeout
+	MaxBashTimeout            = automationspec.MaxBashTimeout
+	MaxRunnerBashTimeout      = automationspec.MaxRunnerBashTimeout
+	MaxInputs                 = automationspec.MaxInputs
+	MaxInputValueBytes        = automationspec.MaxInputValueBytes
+	MaxConfirmBytes           = automationspec.MaxConfirmBytes
+	MaxDescriptionLen         = automationspec.MaxDescriptionLen
+	MaxBashRunBytes           = automationspec.MaxBashRunBytes
+	MaxBashCaches             = automationspec.MaxBashCaches
+	MaxBashCachePaths         = automationspec.MaxBashCachePaths
+	MaxBashCacheKeyLen        = automationspec.MaxBashCacheKeyLen
+	MaxBashRestoreKeys        = automationspec.MaxBashRestoreKeys
+	MaxRunsOnTargets          = automationspec.MaxRunsOnTargets
+	DefaultAgentMaxChangesets = automationspec.DefaultAgentMaxChangesets
+	DefaultAgentMaxTurns      = automationspec.DefaultAgentMaxTurns
 )
 
 // Target kinds accepted by action.bash.runs_on.
 const (
 	RunsOnKindAgent = automationspec.RunsOnKindAgent
-	RunsOnKindGroup = automationspec.RunsOnKindGroup
 	RunsOnKindLabel = automationspec.RunsOnKindLabel
 )
 
@@ -172,19 +203,39 @@ const (
 // Type aliases preserve 100% compatibility with internal/automations callers
 // while keeping the canonical schema/parser in the pure leaf internal/automationspec.
 type (
-	File              = automationspec.File
-	Automation        = automationspec.Automation
-	Action            = automationspec.Action
-	UsesAction        = automationspec.UsesAction
-	StepSpec          = automationspec.StepSpec
-	HTTPAction        = automationspec.HTTPAction
-	BashAction        = automationspec.BashAction
-	BashCacheSpec     = automationspec.BashCacheSpec
-	InputSpec         = automationspec.InputSpec
-	ManualPolicy      = automationspec.ManualPolicy
-	ParseError        = automationspec.ParseError
-	AutomationProblem = automationspec.AutomationProblem
-	UsesRef           = automationspec.UsesRef
+	File               = automationspec.File
+	Automation         = automationspec.Automation
+	Action             = automationspec.Action
+	UsesAction         = automationspec.UsesAction
+	StepSpec           = automationspec.StepSpec
+	HTTPAction         = automationspec.HTTPAction
+	BashAction         = automationspec.BashAction
+	AgentAction        = automationspec.AgentAction
+	BashCacheSpec      = automationspec.BashCacheSpec
+	InputSpec          = automationspec.InputSpec
+	ManualPolicy       = automationspec.ManualPolicy
+	EventFilter        = automationspec.EventFilter
+	ScheduleSpec       = automationspec.ScheduleSpec
+	InboundWebhookSpec = automationspec.InboundWebhookSpec
+	ParseError         = automationspec.ParseError
+	AutomationProblem  = automationspec.AutomationProblem
+	UsesRef            = automationspec.UsesRef
+)
+
+// Inbound webhook signature schemes.
+const (
+	WebhookSchemeHMACSHA256   = automationspec.WebhookSchemeHMACSHA256
+	WebhookSchemeGitHubSHA256 = automationspec.WebhookSchemeGitHubSHA256
+	WebhookSchemeStripeV1     = automationspec.WebhookSchemeStripeV1
+	WebhookSchemeBearer       = automationspec.WebhookSchemeBearer
+)
+
+// IsIssueEvent reports whether kind is an issue.* automation event.
+var (
+	IsIssueEvent     = automationspec.IsIssueEvent
+	IsNonFileEvent   = automationspec.IsNonFileEvent
+	NextScheduleFire = automationspec.NextScheduleFire
+	RenderTemplate   = automationspec.RenderTemplate
 )
 
 var (
@@ -203,6 +254,45 @@ func ParsePartial(data []byte) (*File, []AutomationProblem, error) {
 // Parse parses and validates one automations.yaml strictly.
 func Parse(data []byte) (*File, error) {
 	return automationspec.Parse(data)
+}
+
+// ParseConfigPartial extracts and validates defaults, services, checks, and
+// automations from a unified .gitslice/config.yaml file.
+func ParseConfigPartial(data []byte) (*File, []AutomationProblem, bool, error) {
+	return automationspec.ParseConfigPartial(data)
+}
+
+// ParseConfig strictly parses automation/check sections from .gitslice/config.yaml.
+func ParseConfig(data []byte) (*File, bool, error) {
+	return automationspec.ParseConfig(data)
+}
+
+// ParseSplitPartial parses a split automation file under .gitslice/automations/*.yaml.
+func ParseSplitPartial(defaultName string, data []byte) (*File, []AutomationProblem, error) {
+	return automationspec.ParseSplitPartial(defaultName, data)
+}
+
+// ParseSplitPartialWithBase parses a split automation file under
+// .gitslice/automations/*.yaml while inheriting defaults and services from base.
+func ParseSplitPartialWithBase(defaultName string, data []byte, base *File) (*File, []AutomationProblem, error) {
+	return automationspec.ParseSplitPartialWithBase(defaultName, data, base)
+}
+
+// ParseFilePartial parses any automation-bearing config path (config.yaml,
+// automations.yaml, or .gitslice/automations/*.yaml).
+func ParseFilePartial(configPath string, data []byte) (*File, []AutomationProblem, bool, error) {
+	return automationspec.ParseFilePartial(configPath, data)
+}
+
+// MergeFiles merges split automation files onto a base File, reporting duplicates as problems.
+func MergeFiles(base *File, extras ...*File) (*File, []AutomationProblem) {
+	return automationspec.MergeFiles(base, extras...)
+}
+
+// IsConfigPath reports whether p is .gitslice/config.yaml, .gitslice/automations.yaml,
+// or .gitslice/automations/*.yaml.
+func IsConfigPath(p string) bool {
+	return automationspec.IsConfigPath(p)
 }
 
 // ParseTemplate parses and validates a standalone reusable automation template

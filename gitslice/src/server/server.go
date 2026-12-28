@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,11 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gitslice.io/gitslice/core/objectstore/cache"
-	"gitslice.io/gitslice/core/objectstore/filesystem"
-	"gitslice.io/gitslice/core/objectstore/latency"
-	"gitslice.io/gitslice/core/objectstore/packed"
-	"gitslice.io/gitslice/core/treestore"
 	"gitslice.io/gitslice/server/gitcompat"
 	"gitslice.io/gitslice/server/gitmirror"
 	"gitslice.io/gitslice/server/internal/activity"
@@ -30,16 +24,14 @@ import (
 	"gitslice.io/gitslice/server/internal/doorbell"
 	"gitslice.io/gitslice/server/internal/events"
 	"gitslice.io/gitslice/server/internal/indexworker"
-	"gitslice.io/gitslice/server/internal/objectstore/r2"
+	"gitslice.io/gitslice/server/internal/projector"
 	"gitslice.io/gitslice/server/internal/qos"
 	"gitslice.io/gitslice/server/internal/ratelimit"
 	"gitslice.io/gitslice/server/internal/searchshard"
-	"gitslice.io/gitslice/server/internal/secretbox"
 	"gitslice.io/gitslice/server/service"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
-	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	// Registers gzip and zstd, so clients can compress batch calls (ReadFiles,
 	// UploadBlobs, ImportGitCommitBatch) and their responses.
 	_ "gitslice.io/gitslice/contracts/grpccomp"
@@ -47,101 +39,6 @@ import (
 	_ "gitslice.io/gitslice/server/postgres"
 	_ "google.golang.org/grpc/encoding/gzip"
 )
-
-// HTTP server deadlines. The Connect HTTP API carries small, fast requests, so
-// all four deadlines are bounded. The Git smart-HTTP server can stream large,
-// slow clone/fetch/push bodies, so only the header-read and idle deadlines are
-// set (a body read/write deadline would abort legitimate large transfers).
-const (
-	gatewayReadHeaderTimeout = 10 * time.Second
-	gatewayReadTimeout       = 30 * time.Second
-	gatewayWriteTimeout      = 60 * time.Second
-	gatewayIdleTimeout       = 120 * time.Second
-
-	// serverShutdownTimeout bounds how long graceful HTTP drain waits before the
-	// gRPC server is force-stopped; long-lived daemon Connect streams never go
-	// idle on their own.
-	serverShutdownTimeout = 5 * time.Second
-
-	gitReadHeaderTimeout = 10 * time.Second
-	gitIdleTimeout       = 120 * time.Second
-)
-
-type infra struct {
-	db                  storage.Backend
-	rawObjectStore      service.ObjectStore
-	uncachedObjectStore service.ObjectStore
-	objectStore         service.ObjectStore
-	treeStore           *treestore.Store
-	secrets             *secretbox.Box
-}
-
-func openInfra(ctx context.Context, cfg Config) (*infra, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, err
-	}
-	secrets, err := cfg.secretsBox()
-	if err != nil {
-		return nil, err
-	}
-	if secrets == nil {
-		slog.Warn("GITSLICE_SECRETS_KEY is unset; secret storage and signed self-requests are disabled (set GITSLICE_REQUIRE_SECRETS_KEY=1 in production)")
-	}
-	db, err := storage.OpenWithOptions(ctx, cfg.Storage.DatabaseDriver, cfg.Storage.DatabaseURL, storage.OpenOptions{
-		ReadDatabaseURL:  cfg.Storage.ReadDatabaseURL,
-		ReadMaxOpenConns: cfg.Storage.ReadMaxOpenConns,
-		PerAccountRefs:   cfg.Storage.PerAccountRefs,
-	})
-	if err != nil {
-		return nil, err
-	}
-	db.SetSecretsBox(secrets)
-	rawObjectStore, err := newObjectStore(cfg)
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	uncachedObjectStore := packed.NewWithOptions(rawObjectStore, db.PackedObjects(), packed.Options{
-		LocCacheSize: cfg.Storage.PackedLocCacheSize,
-	})
-	objectStore := cache.New(uncachedObjectStore, cfg.Storage.ObjectCacheBytes, 4<<20)
-	treeStore := treestore.NewWithOptions(objectStore, treestore.Options{
-		TreeFormat:         treestore.TreeFormat(cfg.Storage.TreeFormat),
-		MaxFlatLeafEntries: cfg.Storage.TreeMaxFlatEntries,
-	})
-	db.SetTreeStore(treeStore)
-	return &infra{
-		db:                  db,
-		rawObjectStore:      rawObjectStore,
-		uncachedObjectStore: uncachedObjectStore,
-		objectStore:         objectStore,
-		treeStore:           treeStore,
-		secrets:             secrets,
-	}, nil
-}
-
-func (i *infra) Close() error {
-	if i == nil || i.db == nil {
-		return nil
-	}
-	return i.db.Close()
-}
-
-type workerGroup struct {
-	wg sync.WaitGroup
-}
-
-func (g *workerGroup) Go(fn func()) {
-	g.wg.Add(1)
-	go func() {
-		defer g.wg.Done()
-		fn()
-	}()
-}
-
-func (g *workerGroup) Wait() {
-	g.wg.Wait()
-}
 
 // App owns the fully wired server runtime: infrastructure, domain services,
 // background workers, and network listeners/servers.
@@ -163,11 +60,13 @@ type App struct {
 	lastReadyOKAt time.Time
 
 	dispatcher        *events.Dispatcher
+	automationEngine  *automations.Engine
+	projectorRunner   *projector.Runner
 	indexWorker       *indexworker.Worker
 	pubRunner         *bgloop.Runner
 	bus               clusterbus.Bus
 	busCloser         io.Closer
-	commitPublishedCh chan struct{}
+	commitPublishedCh chan string
 	handlers          *service.Handlers
 
 	grpcServer     *grpc.Server
@@ -266,16 +165,19 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	commitRepo := commitgraph.WrapRepository(db.Repository(), graph)
 	app.commitGraph = graph
 	app.commitHydrator = commitgraph.NewHydrator(commitRepo, storage.DefaultTargetRef, app.gate)
+	app.commitHydrator.SetHydrateAllRefs(true)
 
 	// Build the event dispatcher and wrapped stores before constructing
 	// consumers (automationEngine, gitMirrors), then attach consumers before
 	// StartWorkers launches any goroutine.
 	dispatcher := events.NewDispatcher(events.Stores{
-		Events:     db.Events(),
-		Slices:     db.Slices(),
-		Changesets: db.Changesets(),
-		Checks:     db.Checks(),
-		Auth:       db.Auth(),
+		Events:       db.Events(),
+		DomainEvents: db.DomainEvents(),
+		Slices:       db.Slices(),
+		Changesets:   db.Changesets(),
+		Checks:       db.Checks(),
+		Issues:       db.Issues(),
+		Auth:         db.Auth(),
 	}, events.Options{
 		WebBaseURL:  cfg.webBaseURL(),
 		Gate:        app.gate,
@@ -290,10 +192,15 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		Slices:        events.WrapSlices(db.Slices(), dispatcher),
 		Agents:        db.Agents(),
 		Checks:        events.WrapChecks(db.Checks(), dispatcher),
-		Feedback:      db.Feedback(),
+		Issues:        events.WrapIssues(db.Issues(), dispatcher),
+		Caches:        db.Caches(),
+		Releases:      db.Releases(),
+		CodeIntel:     db.CodeIntel(),
 		Notifications: db.Notifications(),
+		DomainEvents:  db.DomainEvents(),
 		Blames:        db.Blames(),
 		Automations:   db.Automations(),
+		Projectors:    db.Projectors(),
 	}
 	automationEngine := automations.NewEngine(automations.Stores{
 		Auth:        db.Auth(),
@@ -302,21 +209,37 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		Slices:      db.Slices(),
 		Repository:  commitRepo,
 		Checks:      stores.Checks,
+		Issues:      db.Issues(),
+		Projectors:  db.Projectors(),
 	}, automations.Options{
-		Tree:                service.TreeFiles{Repository: commitRepo, Objects: objectStore},
-		DispatchURL:         cfg.Integrations.AutomationDispatchURL,
-		CallbackBaseURL:     cfg.Integrations.CallbackBaseURL,
-		DispatchSecret:      cfg.Integrations.AutomationDispatchSecret,
-		TokenKey:            cfg.automationTokenKey(),
-		AllowPrivateTargets: cfg.Network.OutboundAllowPrivateTargets,
-		OutboundPolicy:      cfg.outboundPolicy(),
+		Tree:                         service.TreeFiles{Repository: commitRepo, Objects: objectStore},
+		DispatchURL:                  cfg.Integrations.AutomationDispatchURL,
+		CallbackBaseURL:              cfg.Integrations.CallbackBaseURL,
+		DispatchSecret:               cfg.Integrations.AutomationDispatchSecret,
+		TokenKey:                     cfg.automationTokenKey(),
+		AllowPrivateTargets:          cfg.Network.OutboundAllowPrivateTargets,
+		OutboundPolicy:               cfg.outboundPolicy(),
+		SliceWorkflowBindingsEnabled: &cfg.Integrations.EnableSliceWorkflowBindings,
+		EmitEvent: func(evCtx context.Context, ev storage.Event) error {
+			recCtx, cancel := context.WithTimeout(context.WithoutCancel(evCtx), 5*time.Second)
+			_, err := db.Events().AppendEvent(recCtx, ev)
+			cancel()
+			if err != nil {
+				slog.WarnContext(evCtx, "record automation event", "event", ev.Kind, "error", err)
+				return err
+			}
+			dispatcher.Nudge()
+			return nil
+		},
+		NudgeDispatcher: dispatcher.Nudge,
 	})
+	app.automationEngine = automationEngine
 	// Slice Git mirrors (design/35_git_mirrors.md): the dispatcher's drains
 	// queue and claim pushes; the projector (below) does them.
 	gitMirrors := &gitmirror.Runner{
 		Mirrors:             db.GitMirrors(),
 		Slices:              db.Slices(),
-		Changesets:          db.Changesets(),
+		Changesets:          stores.Changesets,
 		Checks:              db.Checks(),
 		Events:              db.Events(),
 		Auth:                db.Auth(),
@@ -325,14 +248,27 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		Nudge:               dispatcher.Nudge,
 	}
 	dispatcher.SetConsumers(automationEngine, gitMirrors)
-	dispatcher.SetSliceManifests(&service.SliceManifestProjector{
+	sliceManifestProjector := &service.SliceManifestProjector{
 		Auth:         db.Auth(),
 		Repository:   commitRepo,
 		Slices:       db.Slices(),
-		Changesets:   db.Changesets(),
 		Objects:      objectStore,
 		Mirrors:      db.GitMirrors(),
 		MirrorRunner: gitMirrors,
+	}
+	projectorRunner := projector.NewRunner(projector.Config{
+		Repo:        commitRepo,
+		Checkpoints: db.Projectors(),
+		Coordinator: db.Coordinator(),
+		Owner:       nodeID,
+		Gate:        app.gate,
+	})
+	projectorRunner.Register(sliceManifestProjector)
+	projectorRunner.Register(automationEngine.NewTriggerProjector())
+	app.projectorRunner = projectorRunner
+	dispatcher.SetProjectRef(func(ctx context.Context, ref string) error {
+		_, err := projectorRunner.RunRefIncremental(ctx, ref)
+		return err
 	})
 	app.dispatcher = dispatcher
 
@@ -341,9 +277,10 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	// into both indexworker (async background derivation) and RepositoryService
 	// (on-demand read helpers).
 	derivedMgr, err := derived.NewDefaultManager(derived.Config{
-		Objects: objectStore,
-		Commits: commitRepo,
-		Trees:   inf.treeStore,
+		Objects:       objectStore,
+		Commits:       commitRepo,
+		Trees:         inf.treeStore,
+		MaxCacheBytes: cfg.Storage.DerivedCacheBytes,
 	})
 	if err != nil {
 		return nil, err
@@ -405,50 +342,10 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	}
 	app.bus = bus
 	if bus != nil {
-		app.commitPublishedCh = make(chan struct{}, 1)
+		app.commitPublishedCh = make(chan string, 16)
 	}
 
-	if !cfg.Workers.DisableIndexWorker {
-		iw := indexworker.New(db.Changesets(), cfg.Workers.IndexBatchSize, cfg.Workers.IndexInterval, cfg.Workers.IndexBackoffMax)
-		iw.SetGate(app.gate)
-		iw.SetLeaseCoordinator(db.Coordinator(), nodeID)
-		iw.SetDerivedManager(derivedMgr, derived.FsnodesName, derived.SkeletonManifestsName)
-		if searchSvc != nil {
-			iw.SetSearchIndexer(searchIndexerAdapter{svc: searchSvc})
-		}
-		app.indexWorker = iw
-	}
-	if !cfg.Workers.DisableAsyncPublisher {
-		// A landed commit records changeset.submitted in its transaction.
-		nudge := func() {
-			if app.indexWorker != nil {
-				app.indexWorker.Nudge()
-			}
-			dispatcher.Nudge()
-			app.commitHydrator.Nudge()
-			if app.handlers != nil {
-				app.handlers.NotifyCommitPublished()
-			}
-			if app.commitPublishedCh != nil {
-				select {
-				case app.commitPublishedCh <- struct{}{}:
-				default:
-				}
-			}
-		}
-		app.pubRunner = newLeasedPublisherRunner(
-			db.Changesets(),
-			cfg.Workers.PublishBatchSize,
-			cfg.Workers.PublishInterval,
-			cfg.Workers.PublishBackoffMax,
-			nudge,
-			app.gate,
-			db.Coordinator(),
-			nodeID,
-			"",
-		)
-		db.Changesets().SetPendingPublishListener(app.pubRunner.Nudge)
-	}
+	app.initIndexAndPublishWorkers(cfg, db, dispatcher, derivedMgr, searchSvc)
 
 	dbell, err := doorbell.New(cfg.Integrations.DoorbellURL, cfg.Integrations.DoorbellSecret)
 	if err != nil {
@@ -458,11 +355,22 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	if users := clerk.NewUserClient(cfg.Auth.Clerk.SecretKey); users != nil {
 		clerkUsers = users
 	}
+	notifyLocalCommitPublished := func(targetRef string) {
+		app.commitHydrator.Nudge()
+		if app.handlers != nil {
+			app.handlers.NotifyCommitPublished()
+		}
+		if app.commitPublishedCh != nil {
+			select {
+			case app.commitPublishedCh <- targetRef:
+			default:
+			}
+		}
+	}
 	handlers := service.New(stores, objectStore, tracker, service.Options{
 		AutomationEngine:   automationEngine,
 		Doorbell:           dbell,
 		CIRunners:          cfg.Integrations.CIRunnerDaemons,
-		FeedbackAccount:    cfg.Auth.FeedbackAccount,
 		OperatorSubjects:   cfg.Auth.OperatorSubjects,
 		GitMirrors:         gitMirrors,
 		AgentSignupEnabled: cfg.Auth.AgentSignupEnabled,
@@ -471,13 +379,27 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		ClusterBus:         bus,
 		LeaseCoordinator:   db.Coordinator(),
 		NodeID:             nodeID,
+		LandQueue: service.LandQueueConfig{
+			Store:       db.LandQueue(),
+			Coordinator: db.Coordinator(),
+			NodeID:      nodeID,
+		},
 		OnCommitPublished: func(string) {
 			app.commitHydrator.Nudge()
 		},
-		Derived:     derivedMgr,
-		SearchIndex: searchSvc,
+		OnLocalCommitPublished: notifyLocalCommitPublished,
+		Derived:                derivedMgr,
+		SearchIndex:            searchSvc,
 	})
 	app.handlers = handlers
+	if notifier, ok := db.Changesets().(storage.PublishRevertedNotifier); ok {
+		notifier.SetPublishRevertedListener(func(changesetIDs []string) {
+			handlers.NotifyChangesetsReverted(context.Background(), changesetIDs)
+		})
+	}
+	if app.indexWorker != nil && handlers.CodeIntel != nil {
+		app.indexWorker.SetCodeIntelFastForwarder(codeIntelFastForwardAdapter{svc: handlers.CodeIntel})
+	}
 
 	projector, err := gitcompat.NewProjector(gitcompat.ProjectorStores{
 		Auth:       db.Auth(),
@@ -513,6 +435,7 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	// Wire mirror pusher, follower puller, and webhook handler BEFORE any worker
 	// starts so dispatcher never observes a nil handler.
 	gitMirrors.SetPusher(service.GitMirrorPusher(projector.PushMirror), mirrorRequest)
+	gitMirrors.ReconcilePush = projector.ReconcileMirror
 	gitMirrors.SetPuller((&service.GitMirrorPuller{
 		Auth:                db.Auth(),
 		Slices:              db.Slices(),
@@ -523,6 +446,7 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		CacheRoot:           cfg.gitCacheRoot(),
 		OutboundPolicy:      cfg.outboundPolicy(),
 		AllowPrivateTargets: cfg.Network.OutboundAllowPrivateTargets,
+		OnCommitPublished:   notifyLocalCommitPublished,
 	}).Pull)
 	gitMirrors.SetChangesetPusher(service.GitMirrorChangesetPusher(projector.PushChangesetMirror, projector.DeleteChangesetMirrorRef))
 	gitcompatHandler.SetMirrorRunner(gitMirrors.Run)
@@ -538,7 +462,11 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 	app.limiters = limiters
 	qosCtrl := newServerQoSController(cfg, limiters)
 	app.qosCtrl = qosCtrl
-	app.grpcServer, app.healthServer = newPrincipalGRPCServerWithHealth(resolvePrincipal, handlers, limiters, qosCtrl)
+	app.grpcServer, app.healthServer = newPrincipalGRPCServerWithOpts(resolvePrincipal, handlers, limiters, grpcServerOpts{
+		qosCtrl:      qosCtrl,
+		clientPolicy: cfg.ClientPolicy,
+		analytics:    tracker,
+	})
 	apiHandler := newPrincipalConnectHandler(resolvePrincipal, handlers, limiters, cfg.webBaseURL(), qosCtrl)
 	gitHandler := limiters.httpIPMiddleware()(qosCtrl.HTTPMiddleware()(gitcompatHandler))
 	var oidcHandler http.Handler
@@ -556,394 +484,16 @@ func buildApp(ctx context.Context, cfg Config) (*App, error) {
 		Repository:       commitRepo,
 		Slices:           db.Slices(),
 		ObjectStore:      objectStore,
+		RawObjectStore:   inf.rawObjectStore,
+		PackedObjects:    db.PackedObjects(),
 		TokenKey:         service.DeriveEdgeTokenKey(cfg.Storage.SecretsKey),
 	})
 	gatewayMux = mountEdgeReadRoutes(gatewayMux, limiters.httpIPMiddleware()(qosCtrl.HTTPMiddleware()(withCORS(edgeReadHandler, cfg.Network.HTTPAllowedOrigin))))
 
-	lis, err := net.Listen("tcp", cfg.Network.GRPCAddr)
-	if err != nil {
+	if err := app.initListeners(gatewayMux, gitHandler); err != nil {
 		return nil, err
-	}
-	app.combinedLis = lis
-	app.combinedServer = &http.Server{
-		Handler:           newCombinedServerHandler(app.grpcServer, gatewayMux, app.gate),
-		ReadHeaderTimeout: gatewayReadHeaderTimeout,
-		IdleTimeout:       gatewayIdleTimeout,
-	}
-
-	if cfg.Network.HTTPAddr != "" {
-		gatewayLis, err := net.Listen("tcp", cfg.Network.HTTPAddr)
-		if err != nil {
-			return nil, err
-		}
-		app.gatewayLis = gatewayLis
-		app.gatewayServer = &http.Server{
-			Handler:           app.gate.Middleware(gatewayMux),
-			ReadHeaderTimeout: gatewayReadHeaderTimeout,
-			ReadTimeout:       gatewayReadTimeout,
-			WriteTimeout:      gatewayWriteTimeout,
-			IdleTimeout:       gatewayIdleTimeout,
-		}
-	}
-	if cfg.Network.GitHTTPAddr != "" {
-		gitHTTPLis, err := net.Listen("tcp", cfg.Network.GitHTTPAddr)
-		if err != nil {
-			return nil, err
-		}
-		app.gitHTTPLis = gitHTTPLis
-		app.gitHTTPServer = &http.Server{
-			Handler: app.gate.Middleware(gitHandler),
-			// Git clone/fetch/push transfers can be large and slow, so only the
-			// header-read deadline (slowloris protection) and the idle-keepalive
-			// deadline are bounded here; body read/write are left to the request
-			// context and the body-size cap in the handler.
-			ReadHeaderTimeout: gitReadHeaderTimeout,
-			IdleTimeout:       gitIdleTimeout,
-		}
 	}
 
 	ok = true
 	return app, nil
-}
-
-// StartWorkers launches all background workers under app.workers so Shutdown
-// can cancel and drain them cleanly before the database is closed.
-func (a *App) StartWorkers(ctx context.Context) {
-	if a.dispatcher != nil {
-		a.workers.Go(func() { a.dispatcher.Run(ctx) })
-	}
-	if a.infra != nil && a.infra.db != nil && a.infra.objectStore != nil {
-		a.workers.Go(func() { a.runSliceManifestMigration(ctx) })
-	}
-	if a.indexWorker != nil {
-		a.workers.Go(func() { a.indexWorker.Run(ctx) })
-	}
-	if a.pubRunner != nil {
-		a.workers.Go(func() { a.pubRunner.Run(ctx) })
-	}
-	if a.commitHydrator != nil {
-		a.workers.Go(func() { a.commitHydrator.Run(ctx) })
-	}
-	if a.bus != nil && a.commitPublishedCh != nil {
-		a.workers.Go(func() { a.runCommitPublishedBroadcaster(ctx) })
-	}
-	if a.handlers != nil {
-		for _, worker := range a.handlers.Workers(service.WorkerOptions{
-			DisableBlameWarmer: a.cfg.Workers.DisableBlameWarmer,
-			GitBlobBackfill:    a.cfg.Workers.GitBlobBackfill,
-			Gate:               a.gate,
-		}) {
-			worker := worker
-			a.workers.Go(func() { worker(ctx) })
-		}
-	}
-}
-
-func (a *App) runSliceManifestMigration(ctx context.Context) {
-	storage.WithLease(ctx, a.infra.db.Coordinator(), "slice_manifest_migration", a.nodeID, 2*time.Minute, func(leaseCtx context.Context) {
-		summary, err := service.MigrateAllSliceManifests(leaseCtx, service.SliceManifestMigrationDeps{
-			Auth:       a.infra.db.Auth(),
-			Repository: a.infra.db.Repository(),
-			Slices:     a.infra.db.Slices(),
-			Blobs:      a.infra.db.Blobs(),
-			Objects:    a.infra.objectStore,
-			Mirrors:    a.infra.db.GitMirrors(),
-		})
-		if err != nil {
-			if leaseCtx.Err() == nil {
-				slog.Warn("slice manifest startup migration finished with errors",
-					"error", err,
-					"accounts_scanned", summary.AccountsScanned,
-					"accounts_migrated", summary.AccountsMigrated,
-					"manifests_written", summary.ManifestsWritten,
-					"merge_files_updated", summary.MergeFilesUpdated,
-				)
-			}
-		}
-		if summary.ManifestsWritten > 0 || summary.MergeFilesUpdated > 0 {
-			slog.Info("slice manifest startup migration complete",
-				"accounts_scanned", summary.AccountsScanned,
-				"accounts_migrated", summary.AccountsMigrated,
-				"manifests_written", summary.ManifestsWritten,
-				"merge_files_updated", summary.MergeFilesUpdated,
-				"slices_skipped", summary.SlicesSkipped,
-			)
-			if a.indexWorker != nil {
-				a.indexWorker.Nudge()
-			}
-			if a.commitHydrator != nil {
-				a.commitHydrator.Nudge()
-			}
-			if a.commitPublishedCh != nil {
-				select {
-				case a.commitPublishedCh <- struct{}{}:
-				default:
-				}
-			}
-		}
-	})
-}
-
-func (a *App) runCommitPublishedBroadcaster(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-a.commitPublishedCh:
-			pubCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := a.bus.Publish(pubCtx, clusterbus.Signal{
-				Kind:   clusterbus.KindCommitPublished,
-				Target: storage.DefaultTargetRef,
-			})
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				slog.Warn("cluster bus commit published broadcast failed", "error", err)
-			}
-		}
-	}
-}
-
-// Serve runs the network servers until ctx is cancelled or a listener fails,
-// then performs a graceful Shutdown before returning.
-func (a *App) Serve(ctx context.Context) error {
-	errCh := make(chan error, 3)
-	go func() {
-		slog.Info("gitslice server listening", "grpc_addr", a.combinedLis.Addr().String())
-		errCh <- a.combinedServer.Serve(a.combinedLis)
-	}()
-	if a.gatewayServer != nil {
-		go func() {
-			slog.Info("gitslice http gateway listening", "http_addr", a.gatewayLis.Addr().String())
-			errCh <- a.gatewayServer.Serve(a.gatewayLis)
-		}()
-	}
-	if a.gitHTTPServer != nil {
-		go func() {
-			slog.Info("gitslice git http listening", "git_http_addr", a.gitHTTPLis.Addr().String())
-			errCh <- a.gitHTTPServer.Serve(a.gitHTTPLis)
-		}()
-	}
-
-	select {
-	case <-ctx.Done():
-		a.Shutdown()
-		return ctx.Err()
-	case err := <-errCh:
-		a.Shutdown()
-		if errors.Is(err, grpc.ErrServerStopped) || errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	}
-}
-
-var errServerDraining = errors.New("server is draining")
-
-const (
-	readyzPingTimeout = 2 * time.Second
-	readyzCacheTTL    = time.Second
-)
-
-func (a *App) checkReady(ctx context.Context) error {
-	if a.draining.Load() {
-		return errServerDraining
-	}
-	if !a.cfg.Cluster.ReadyzCheckDB || a.infra == nil || a.infra.db == nil {
-		return nil
-	}
-	a.readyMu.Lock()
-	if !a.lastReadyOKAt.IsZero() && time.Since(a.lastReadyOKAt) < readyzCacheTTL {
-		a.readyMu.Unlock()
-		return nil
-	}
-	a.readyMu.Unlock()
-
-	pingCtx, cancel := context.WithTimeout(ctx, readyzPingTimeout)
-	defer cancel()
-	if err := a.infra.db.PingContext(pingCtx); err != nil {
-		slog.Warn("readiness db ping failed", "error", err)
-		return err
-	}
-	a.readyMu.Lock()
-	a.lastReadyOKAt = time.Now()
-	a.readyMu.Unlock()
-	return nil
-}
-
-// Shutdown drains HTTP/gRPC servers, cancels background workers, and waits for
-// every worker goroutine to exit before returning.
-func (a *App) Shutdown() {
-	a.shutdownOnce.Do(func() {
-		a.draining.Store(true)
-		if a.healthServer != nil {
-			a.healthServer.SetServingStatus("", healthv1.HealthCheckResponse_NOT_SERVING)
-		}
-		if delay := a.cfg.Cluster.ShutdownDrainDelay; delay > 0 {
-			slog.Info("gitslice server draining before closing listeners", "delay", delay)
-			time.Sleep(delay)
-		}
-		// Bound the HTTP drain: long-lived AgentService.Connect streams would
-		// otherwise keep the combined server from ever going idle.
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), a.cfg.shutdownTimeout())
-		defer cancel()
-		if a.combinedServer != nil {
-			_ = a.combinedServer.Shutdown(shutdownCtx)
-		}
-		// gRPC is multiplexed over HTTP via grpcServer.ServeHTTP; that
-		// serverHandlerTransport does not implement Drain(), so GracefulStop()
-		// panics whenever a server stream is still open at shutdown (as the
-		// daemon Connect stream always is). Stop() closes the handler
-		// transports without draining, which is correct here because
-		// combinedServer.Shutdown already drained in-flight HTTP/gRPC requests.
-		if a.grpcServer != nil {
-			a.grpcServer.Stop()
-		}
-		if a.gatewayServer != nil {
-			_ = a.gatewayServer.Shutdown(shutdownCtx)
-		}
-		if a.gitHTTPServer != nil {
-			_ = a.gitHTTPServer.Shutdown(shutdownCtx)
-		}
-		if a.handlers != nil {
-			_ = a.handlers.Close(shutdownCtx)
-		}
-		if a.workerCancel != nil {
-			a.workerCancel()
-		}
-		a.workers.Wait()
-	})
-}
-
-// Close shuts down servers and workers, closes any unstarted listeners, flushes
-// analytics, and closes the database pool.
-func (a *App) Close() {
-	a.closeOnce.Do(func() {
-		a.Shutdown()
-		if a.combinedLis != nil {
-			_ = a.combinedLis.Close()
-		}
-		if a.gatewayLis != nil {
-			_ = a.gatewayLis.Close()
-		}
-		if a.gitHTTPLis != nil {
-			_ = a.gitHTTPLis.Close()
-		}
-		if a.tracker != nil {
-			if err := a.tracker.Close(); err != nil {
-				slog.Warn("failed to close analytics client", "error", err)
-			}
-		}
-		if a.searchSvc != nil {
-			a.searchSvc.Close()
-		}
-		if a.busCloser != nil {
-			if err := a.busCloser.Close(); err != nil {
-				slog.Warn("failed to close cluster bus", "error", err)
-			}
-		}
-		if a.infra != nil {
-			if err := a.infra.Close(); err != nil {
-				slog.Warn("failed to close database", "error", err)
-			}
-		}
-	})
-}
-
-// Migrate opens the configured metadata database, runs pending schema
-// migrations, and closes the connection pool.
-func Migrate(ctx context.Context, cfg Config) (err error) {
-	inf, err := openInfra(ctx, cfg)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if closeErr := inf.Close(); err == nil && closeErr != nil {
-			err = closeErr
-		}
-	}()
-	return inf.db.Migrate(ctx)
-}
-
-// newObjectStore selects the object store backend from config: Cloudflare R2 when
-// OBJECT_STORE_TYPE=r2, otherwise the prototype filesystem store. An optional
-// benchmark latency wrapper remains inside the cache installed by callers.
-func newObjectStore(cfg Config) (service.ObjectStore, error) {
-	var objectStore service.ObjectStore
-	if cfg.usesR2() {
-		store, err := r2.New(cfg.Storage.R2)
-		if err != nil {
-			return nil, err
-		}
-		objectStore = store
-	} else {
-		store, err := filesystem.New(cfg.Storage.ObjectStoreRoot)
-		if err != nil {
-			return nil, err
-		}
-		objectStore = store
-	}
-	if cfg.Storage.ObjectStoreLatency > 0 {
-		objectStore = latency.New(objectStore, cfg.Storage.ObjectStoreLatency)
-	}
-	return objectStore, nil
-}
-
-type searchIndexerAdapter struct {
-	svc *searchshard.Service
-}
-
-func (a searchIndexerAdapter) IndexRefCommit(ctx context.Context, targetRef, commitID string) error {
-	if a.svc == nil {
-		return nil
-	}
-	if account, ok := storage.ParseAccountMainRef(targetRef); ok {
-		_, err := a.svc.IndexScopeCommit(ctx, account, commitID)
-		if errors.Is(err, searchshard.ErrAutoIndexLimitExceeded) || errors.Is(err, searchshard.ErrIndexLeaseHeld) {
-			return nil
-		}
-		return err
-	}
-	return a.IndexCommit(ctx, commitID)
-}
-
-func (a searchIndexerAdapter) IndexCommit(ctx context.Context, commitID string) error {
-	if a.svc == nil {
-		return nil
-	}
-	// When the unified global manifest is still cold (e.g. first seed on a
-	// multi-tenant prod instance), compact the changed account scopes FIRST
-	// (~1-2s) so active tenants immediately reach zero delta lag even if a
-	// rolling deploy interrupts the longer global cold build.
-	if !a.svc.HasScopeManifest(ctx, "") {
-		scopeErr := a.svc.IndexChangedScopes(ctx, commitID)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if _, err := a.svc.IndexCommit(ctx, commitID); err != nil {
-			if ctx.Err() != nil {
-				return err
-			}
-			if errors.Is(err, searchshard.ErrAutoIndexLimitExceeded) {
-				slog.Info("searchshard global auto-index exceeded limit; serving from scoped manifests", "commit_id", commitID, "error", err)
-			} else {
-				slog.Warn("searchshard cold global indexing failed; serving from scoped manifests", "commit_id", commitID, "error", err)
-			}
-			return scopeErr
-		}
-		return scopeErr
-	}
-
-	// Warm global manifest: incremental compaction rebuilds only touched shards (~1-3s).
-	if _, err := a.svc.IndexCommit(ctx, commitID); err != nil {
-		if ctx.Err() != nil {
-			return err
-		}
-		if errors.Is(err, searchshard.ErrAutoIndexLimitExceeded) {
-			slog.Info("searchshard global auto-index exceeded limit, indexing changed account scopes", "commit_id", commitID, "error", err)
-		} else {
-			slog.Warn("searchshard global indexing failed, falling back to changed account scopes", "commit_id", commitID, "error", err)
-		}
-		return a.svc.IndexChangedScopes(ctx, commitID)
-	}
-	return nil
 }

@@ -50,12 +50,6 @@ func (s *SliceStore) Rename(ctx context.Context, sliceID, newName string) (*core
 			stack.AuthoringSlice = cloneSliceRef(next)
 		}
 	}
-	for id, intent := range s.b.pathIntents {
-		if intent.SliceID == sliceID {
-			intent.Slice = next.Slice
-			s.b.pathIntents[id] = intent
-		}
-	}
 	return cloneSlice(slice), nil
 }
 
@@ -102,6 +96,22 @@ func (s *SliceStore) SetMergeOnSubmit(ctx context.Context, sliceID string, enabl
 		return nil, storage.ErrNotFound
 	}
 	slice.MergeOnSubmit = enabled
+	return cloneSlice(slice), nil
+}
+
+// SetMergeQueueMode configures the slice's speculative merge queue mode.
+func (s *SliceStore) SetMergeQueueMode(ctx context.Context, sliceID, mode string) (*corev1.Slice, error) {
+	norm, err := storage.NormalizeMergeQueueMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	slice := s.b.slices[sliceID]
+	if slice == nil || s.b.retiredSlices[sliceID] {
+		return nil, storage.ErrNotFound
+	}
+	slice.MergeQueueMode = norm
 	return cloneSlice(slice), nil
 }
 
@@ -152,11 +162,6 @@ func (s *SliceStore) Retire(ctx context.Context, sliceID string) error {
 		}
 	}
 	s.b.retiredSlices[sliceID] = true
-	for id, intent := range s.b.pathIntents {
-		if intent.SliceID == sliceID {
-			delete(s.b.pathIntents, id)
-		}
-	}
 	return nil
 }
 

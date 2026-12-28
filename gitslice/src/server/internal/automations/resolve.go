@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"gitslice.io/gitslice/contracts/automationspec"
+	"gitslice.io/gitslice/contracts/gitslicecfg"
 	gspaths "gitslice.io/gitslice/core/paths"
 )
 
@@ -20,11 +21,24 @@ type TreeReader interface {
 	ReadFile(ctx context.Context, rootTreeID, path string) ([]byte, error)
 }
 
+// DirLister is an optional extension of TreeReader that lists canonical file
+// paths directly under dirPath (e.g. "/account/dir/.gitslice/automations").
+type DirLister = automationspec.DirLister
+
 // Change is one changed file, at canonical paths.
 type Change struct {
 	Path    string `json:"path"`
 	Kind    string `json:"kind"`
 	OldPath string `json:"old_path,omitempty"`
+}
+
+// BoundSliceScope describes a resolved target slice's immutable checkout
+// prefixes used when matching slice-bound workflows during event dispatch.
+type BoundSliceScope struct {
+	SliceID          string
+	Handle           string
+	Version          int64
+	CheckoutPrefixes []string
 }
 
 // Event is what happened, as far as choosing triggers goes.
@@ -37,10 +51,33 @@ type Event struct {
 	// folders above them are searched for automations.
 	Changes []Change
 	// Folders are searched, with the folders above them, when the event is
-	// not about files (a tag: the tagging slice's included paths).
+	// not about files (a tag, issue, schedule, or inbound webhook).
 	Folders []string
-	// Only, when set, runs just this trigger id (a manual run).
+	// ExtraFolders are off-spine defining folders discovered via slice bindings
+	// (CoveringIDsByPath + bound definitions or VFS lag fallback) to evaluate
+	// through full matchAutomation rules alongside ancestor-spine folders.
+	ExtraFolders []string
+	// BoundSliceScopes maps normalized lower-case slice handles ("account/slice"
+	// and aliases) to their resolved target slice scope.
+	BoundSliceScopes map[string]BoundSliceScope
+	// ResolveBoundSlice lazily resolves a declared slice: handle ("account/slice")
+	// into a BoundSliceScope only when an enabled workflow with slice: is evaluated,
+	// avoiding unnecessary Slices.Get calls for events with no slice-bound workflows.
+	ResolveBoundSlice func(ctx context.Context, rawSlice string) (BoundSliceScope, bool, error)
+	// CandidateSliceIDs contains the slice IDs covering the event's changed paths
+	// or target slice (for non-file events like tag.created / issue.*).
+	CandidateSliceIDs map[string]bool
+	// EnableSliceBindings toggles Stage 4 slice-bound match scope evaluation.
+	EnableSliceBindings bool
+	// Only, when set, runs just this trigger id (manual, schedule, or inbound webhook).
 	Only string
+	// Labels holds the relevant issue labels (added labels for issue.labeled,
+	// or current issue labels for other issue.* events).
+	Labels []string
+	// SliceFullName is "account/slice" when the event belongs to a slice.
+	SliceFullName string
+	// ActorRole is the actor's effective role ("admin", "writer", "contributor", "reader").
+	ActorRole string
 }
 
 // Match is a trigger the event sets off.
@@ -50,7 +87,11 @@ type Match struct {
 	ID   string
 	Name string
 	// Folder is the canonical folder that holds the .gitslice folder.
-	Folder     string
+	Folder string
+	// ConfigFile is the canonical config path that defined this automation
+	// (e.g. "/acme/.gitslice/config.yaml", "/acme/.gitslice/automations/deploy.yaml",
+	// or legacy "/acme/.gitslice/automations.yaml").
+	ConfigFile string
 	Automation Automation
 	// Changes are the event's changes this trigger matched.
 	Changes []Change
@@ -68,6 +109,32 @@ type Problem struct {
 	Message string
 }
 
+// readFolderFile loads a folder's automation/check/workflow definitions from
+// unified .gitslice/config.yaml, legacy split .gitslice/automations/*.yaml,
+// and standalone .gitslice/workflows/*.yaml via the shared automationspec
+// folder loader.
+func readFolderFile(ctx context.Context, tree TreeReader, rootTreeID, folder string) (parsed *File, sourceFile string, fileByName map[string]string, problems []Problem, found bool, hasDockerfile bool, err error) {
+	loaded, err := automationspec.LoadFolder(ctx, tree, rootTreeID, "", folder, ErrNotFound)
+	if err != nil {
+		return nil, "", nil, nil, false, false, err
+	}
+	if loaded == nil {
+		return nil, "", map[string]string{}, nil, false, false, nil
+	}
+	if len(loaded.Problems) > 0 {
+		problems = make([]Problem, 0, len(loaded.Problems))
+		for _, p := range loaded.Problems {
+			problems = append(problems, Problem{
+				Folder:  p.Folder,
+				File:    p.File,
+				Name:    p.Name,
+				Message: p.Message,
+			})
+		}
+	}
+	return loaded.File, loaded.SourceFile, loaded.FileByName, problems, loaded.Found, loaded.HasDockerfile, nil
+}
+
 // Resolve reads the triggers files on the event's folders from the tree and
 // returns the triggers it sets off, sorted by id, and the files that do not
 // parse.
@@ -75,8 +142,10 @@ func Resolve(ctx context.Context, tree TreeReader, rootTreeID string, ev Event) 
 	root := "/" + strings.Trim(ev.Account, "/")
 	var folders []string
 	seen := map[string]bool{}
+	onSpine := map[string]bool{}
 	add := func(p string) {
 		for _, folder := range folderSpine(root, p) {
+			onSpine[folder] = true
 			if !seen[folder] {
 				seen[folder] = true
 				folders = append(folders, folder)
@@ -96,47 +165,70 @@ func Resolve(ctx context.Context, tree TreeReader, rootTreeID string, ev Event) 
 		for _, f := range ev.Folders {
 			add(strings.TrimRight(f, "/") + "/x")
 		}
+		for _, extra := range ev.ExtraFolders {
+			f := strings.TrimRight(strings.TrimSpace(extra), "/")
+			if f == "" || !gspaths.Contains(root, f) {
+				continue
+			}
+			if !seen[f] {
+				seen[f] = true
+				folders = append(folders, f)
+			}
+		}
 	}
 	sort.Strings(folders)
 
 	var matches []Match
 	var problems []Problem
 	for _, folder := range folders {
-		file := folder + "/" + FileName
-		data, err := tree.ReadFile(ctx, rootTreeID, file)
-		if errors.Is(err, ErrNotFound) {
+		parsed, file, fileByName, folderProblems, found, hasFolderDockerfile, err := readFolderFile(ctx, tree, rootTreeID, folder)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found {
 			continue
 		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("read %s: %w", file, err)
-		}
-		parsed, parseProblems, err := ParsePartial(data)
-		if err != nil {
-			problems = append(problems, Problem{Folder: folder, File: file, Message: err.Error()})
-			continue
-		}
-		for _, p := range parseProblems {
-			if ev.Only != "" && ID(root, folder, p.Name) != ev.Only {
-				continue
+		if onSpine[folder] || ev.Only != "" {
+			for _, p := range folderProblems {
+				if ev.Only != "" && p.Name != "" && ID(root, folder, p.Name) != ev.Only {
+					continue
+				}
+				problems = append(problems, p)
 			}
-			problems = append(problems, Problem{Folder: folder, File: file, Name: p.Name, Message: p.Message})
+		}
+		if parsed == nil {
+			continue
 		}
 		for _, name := range sortedNames(parsed.Automations) {
 			t := parsed.Automations[name]
+			if !t.IsEnabled() {
+				continue
+			}
+			// Off-spine extra folders only contribute explicitly slice-bound workflows.
+			if ev.Only == "" && !onSpine[folder] && strings.TrimSpace(t.Slice) == "" {
+				continue
+			}
+			automationspec.ApplyFolderDockerfileDefault(&t, hasFolderDockerfile)
+			cfgFile := fileByName[name]
+			if cfgFile == "" {
+				cfgFile = file
+			}
 			id := ID(root, folder, name)
 			if ev.Only != "" {
 				if id == ev.Only {
-					matches = append(matches, Match{ID: id, Name: name, Folder: folder, Automation: t})
+					if ev.Kind == "" || ev.Kind == EventManual || contains(t.On, ev.Kind) {
+						matches = append(matches, Match{ID: id, Name: name, Folder: folder, ConfigFile: cfgFile, Automation: t})
+					}
 				}
 				continue
 			}
-			changes, ok, err := matchAutomation(root, folder, t, ev)
+			changes, ok, err := matchAutomation(ctx, root, folder, t, ev)
 			if err != nil {
-				problems = append(problems, Problem{Folder: folder, File: file, Name: name, Message: fmt.Sprintf("automation %s: %v", name, err)})
+				problems = append(problems, Problem{Folder: folder, File: cfgFile, Name: name, Message: fmt.Sprintf("automation %s: %v", name, err)})
 				continue
 			}
 			if ok {
-				matches = append(matches, Match{ID: id, Name: name, Folder: folder, Automation: t, Changes: changes})
+				matches = append(matches, Match{ID: id, Name: name, Folder: folder, ConfigFile: cfgFile, Automation: t, Changes: changes})
 			}
 		}
 	}
@@ -146,18 +238,61 @@ func Resolve(ctx context.Context, tree TreeReader, rootTreeID string, ev Event) 
 
 // matchAutomation says whether an automation fires for the event, and for which of
 // its changes.
-func matchAutomation(root, folder string, t Automation, ev Event) ([]Change, bool, error) {
+func matchAutomation(ctx context.Context, root, folder string, t Automation, ev Event) ([]Change, bool, error) {
 	if !contains(t.On, ev.Kind) {
 		return nil, false, nil
 	}
 	if len(t.Refs) > 0 && !refMatches(t.Refs, ev.Ref) {
 		return nil, false, nil
 	}
+	if !filterMatches(t.Filter, ev) {
+		return nil, false, nil
+	}
+	boundHandle := strings.ToLower(strings.TrimSpace(t.Slice))
+	if boundHandle != "" {
+		if !ev.EnableSliceBindings {
+			return nil, false, nil
+		}
+		scope, ok := ev.BoundSliceScopes[boundHandle]
+		if !ok && ev.ResolveBoundSlice != nil {
+			var rerr error
+			scope, ok, rerr = ev.ResolveBoundSlice(ctx, t.Slice)
+			if rerr != nil {
+				return nil, false, rerr
+			}
+		}
+		if !ok || scope.SliceID == "" || len(scope.CheckoutPrefixes) == 0 {
+			return nil, false, nil
+		}
+		if len(ev.CandidateSliceIDs) > 0 && !ev.CandidateSliceIDs[scope.SliceID] {
+			return nil, false, nil
+		}
+		if len(ev.Changes) == 0 {
+			if !IsNonFileEvent(ev.Kind) {
+				return nil, false, nil
+			}
+			return nil, ev.CandidateSliceIDs[scope.SliceID], nil
+		}
+		var matched []Change
+		for _, c := range ev.Changes {
+			if len(t.Changes) > 0 && !contains(t.Changes, c.Kind) {
+				continue
+			}
+			ok, err := changeMatchesScope(root, scope.CheckoutPrefixes, t.Paths, c)
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
+				matched = append(matched, c)
+			}
+		}
+		return matched, len(matched) > 0, nil
+	}
 	if len(ev.Changes) == 0 {
-		// A tag is not about files: it fires in the folders the event names.
-		// A changeset event without files (created before its first
-		// patchset) has nothing to run on.
-		return nil, ev.Kind == EventTagCreated, nil
+		// Non-file events (tags, issues, schedules, inbound webhooks) fire on
+		// matching folder spines directly. A changeset event without files
+		// (created before its first patchset) has nothing to run on.
+		return nil, IsNonFileEvent(ev.Kind), nil
 	}
 	var matched []Change
 	for _, c := range ev.Changes {
@@ -173,6 +308,72 @@ func matchAutomation(root, folder string, t Automation, ev Event) ([]Change, boo
 		}
 	}
 	return matched, len(matched) > 0, nil
+}
+
+func filterMatches(f *EventFilter, ev Event) bool {
+	if f == nil {
+		return true
+	}
+	if len(f.Labels) > 0 {
+		matched := false
+		for _, want := range f.Labels {
+			for _, got := range ev.Labels {
+				if strings.EqualFold(strings.TrimSpace(got), want) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(f.Slices) > 0 {
+		sliceNorm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ev.SliceFullName), ":", "/"))
+		matched := false
+		for _, want := range f.Slices {
+			if sliceNorm == want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	if len(f.ActorRoles) > 0 {
+		roleNorm := strings.ToLower(strings.TrimSpace(ev.ActorRole))
+		matched := false
+		for _, want := range f.ActorRoles {
+			if roleNorm == want || (roleNorm == "owner" && want == "admin") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// changeMatchesScope applies a slice-bound trigger's account-relative paths
+// globs to any change endpoint (new or old move path) contained in
+// checkoutPrefixes.
+func changeMatchesScope(root string, checkoutPrefixes []string, patterns []string, c Change) (bool, error) {
+	for _, p := range []string{c.Path, c.OldPath} {
+		if p == "" || !PathWithinPrefixes(p, checkoutPrefixes) {
+			continue
+		}
+		ok, err := globsMatch(root, root, patterns, p)
+		if err != nil || ok {
+			return ok, err
+		}
+	}
+	return false, nil
 }
 
 // changeMatches applies a trigger's paths globs to a change under its
@@ -249,40 +450,81 @@ func sortedNames(m map[string]Automation) []string {
 	return out
 }
 
-// List returns every trigger defined in folder or a folder above it, and the
-// triggers files there that do not parse.
+// List returns every enabled trigger defined in folder or a folder above it,
+// and the triggers files there that do not parse.
 func List(ctx context.Context, tree TreeReader, rootTreeID, account, folder string) ([]Match, []Problem, error) {
+	return ListWithOptions(ctx, tree, rootTreeID, account, folder, false)
+}
+
+// ListWithOptions returns every trigger defined in folder or a folder above it,
+// optionally including disabled definitions when includeDisabled is true.
+func ListWithOptions(ctx context.Context, tree TreeReader, rootTreeID, account, folder string, includeDisabled bool) ([]Match, []Problem, error) {
 	root := "/" + strings.Trim(account, "/")
 	var matches []Match
 	var problems []Problem
 	for _, f := range folderSpine(root, strings.TrimRight(folder, "/")+"/x") {
-		file := f + "/" + FileName
-		data, err := tree.ReadFile(ctx, rootTreeID, file)
-		if errors.Is(err, ErrNotFound) {
-			// A file under the old name is silently not read anywhere else;
-			// say so where automations are listed.
-			legacy := f + "/" + LegacyFileName
-			if _, lerr := tree.ReadFile(ctx, rootTreeID, legacy); lerr == nil {
-				problems = append(problems, Problem{Folder: f, File: legacy, Message: "automations are no longer read from " + LegacyFileName + ": rename it to " + FileName})
+		parsed, file, fileByName, folderProblems, found, hasFolderDockerfile, err := readFolderFile(ctx, tree, rootTreeID, f)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found {
+			// Files under legacy names are no longer read; report them where automations are listed.
+			for _, legacyRel := range []string{LegacyFileName, FileName} {
+				legacy := f + "/" + legacyRel
+				if _, lerr := tree.ReadFile(ctx, rootTreeID, legacy); lerr == nil {
+					problems = append(problems, Problem{Folder: f, File: legacy, Message: "automations are no longer read from " + legacyRel + ": migrate into " + gitslicecfg.UnifiedConfigPath})
+				}
 			}
 			continue
 		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("read %s: %w", file, err)
-		}
-		parsed, parseProblems, err := ParsePartial(data)
-		if err != nil {
-			problems = append(problems, Problem{Folder: f, File: file, Message: err.Error()})
+		problems = append(problems, folderProblems...)
+		if parsed == nil {
 			continue
 		}
-		for _, p := range parseProblems {
-			problems = append(problems, Problem{Folder: f, File: file, Name: p.Name, Message: p.Message})
-		}
 		for _, name := range sortedNames(parsed.Automations) {
-			matches = append(matches, Match{ID: ID(root, f, name), Name: name, Folder: f, Automation: parsed.Automations[name]})
+			t := parsed.Automations[name]
+			if !includeDisabled && !t.IsEnabled() {
+				continue
+			}
+			automationspec.ApplyFolderDockerfileDefault(&t, hasFolderDockerfile)
+			cfgFile := fileByName[name]
+			if cfgFile == "" {
+				cfgFile = file
+			}
+			matches = append(matches, Match{ID: ID(root, f, name), Name: name, Folder: f, ConfigFile: cfgFile, Automation: t})
 		}
 	}
 	return matches, problems, nil
+}
+
+// ListFolderDirect returns every trigger defined directly inside folder (not
+// walking ancestors), optionally including disabled definitions.
+func ListFolderDirect(ctx context.Context, tree TreeReader, rootTreeID, account, folder string, includeDisabled bool) ([]Match, []Problem, error) {
+	root := "/" + strings.Trim(account, "/")
+	folder = strings.TrimRight(strings.TrimSpace(folder), "/")
+	parsed, file, fileByName, folderProblems, found, hasFolderDockerfile, err := readFolderFile(ctx, tree, rootTreeID, folder)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return nil, nil, nil
+	}
+	var matches []Match
+	if parsed != nil {
+		for _, name := range sortedNames(parsed.Automations) {
+			t := parsed.Automations[name]
+			if !includeDisabled && !t.IsEnabled() {
+				continue
+			}
+			automationspec.ApplyFolderDockerfileDefault(&t, hasFolderDockerfile)
+			cfgFile := fileByName[name]
+			if cfgFile == "" {
+				cfgFile = file
+			}
+			matches = append(matches, Match{ID: ID(root, folder, name), Name: name, Folder: folder, ConfigFile: cfgFile, Automation: t})
+		}
+	}
+	return matches, folderProblems, nil
 }
 
 // changesetEvents are the events that happen while a changeset is open, so
@@ -298,15 +540,11 @@ func CheckSkipped(ctx context.Context, tree TreeReader, rootTreeID, account, ref
 	root := "/" + strings.Trim(account, "/")
 	folder := FolderOf(account, checkID)
 	_, checkName := splitID(checkID)
-	data, err := tree.ReadFile(ctx, rootTreeID, folder+"/"+FileName)
-	if errors.Is(err, ErrNotFound) {
-		return false, false, nil
-	}
+	parsed, _, _, _, found, _, err := readFolderFile(ctx, tree, rootTreeID, folder)
 	if err != nil {
 		return false, false, err
 	}
-	parsed, _, err := ParsePartial(data)
-	if err != nil {
+	if !found || parsed == nil {
 		return false, false, nil
 	}
 	for _, name := range sortedNames(parsed.Automations) {
@@ -315,11 +553,14 @@ func CheckSkipped(ctx context.Context, tree TreeReader, rootTreeID, account, ref
 			continue
 		}
 		declared = true
+		if !t.IsEnabled() {
+			continue
+		}
 		for _, kind := range changesetEvents {
 			if !contains(t.On, kind) {
 				continue
 			}
-			_, fires, err := matchAutomation(root, folder, t, Event{Kind: kind, Account: account, Ref: ref, Changes: changes})
+			_, fires, err := matchAutomation(ctx, root, folder, t, Event{Kind: kind, Account: account, Ref: ref, Changes: changes})
 			if err != nil {
 				return false, true, err
 			}
@@ -332,7 +573,8 @@ func CheckSkipped(ctx context.Context, tree TreeReader, rootTreeID, account, ref
 }
 
 // RequiredForChanges returns the sorted, deduplicated qualified check IDs
-// declared by automations marked `required: true` in `.gitslice/automations.yaml`
+// declared by automations marked `required: true` in `.gitslice/config.yaml`,
+// `.gitslice/automations/*.yaml`, or legacy `.gitslice/automations.yaml`
 // files on the changes' ancestor folders that would fire for at least one
 // open-changeset event on those changes.
 func RequiredForChanges(ctx context.Context, tree TreeReader, rootTreeID, account, ref string, changes []Change) ([]string, error) {
@@ -364,21 +606,16 @@ func RequiredForChanges(ctx context.Context, tree TreeReader, rootTreeID, accoun
 	seenCheck := map[string]struct{}{}
 	var required []string
 	for _, folder := range folders {
-		file := folder + "/" + FileName
-		data, err := tree.ReadFile(ctx, rootTreeID, file)
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
+		parsed, _, _, _, found, _, err := readFolderFile(ctx, tree, rootTreeID, folder)
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", file, err)
+			return nil, err
 		}
-		parsed, _, err := ParsePartial(data)
-		if err != nil {
+		if !found || parsed == nil {
 			continue
 		}
 		for _, name := range sortedNames(parsed.Automations) {
 			t := parsed.Automations[name]
-			if !t.Required || len(t.Checks) == 0 {
+			if !t.IsEnabled() || !t.Required || len(t.Checks) == 0 {
 				continue
 			}
 			firesAny := false
@@ -386,7 +623,7 @@ func RequiredForChanges(ctx context.Context, tree TreeReader, rootTreeID, accoun
 				if !contains(t.On, kind) {
 					continue
 				}
-				_, fires, err := matchAutomation(root, folder, t, Event{Kind: kind, Account: account, Ref: ref, Changes: changes})
+				_, fires, err := matchAutomation(ctx, root, folder, t, Event{Kind: kind, Account: account, Ref: ref, Changes: changes})
 				if err != nil {
 					return nil, err
 				}

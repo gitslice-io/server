@@ -203,7 +203,7 @@ func TestClassifyCheckFailureTransientVsDeterministic(t *testing.T) {
 
 func TestFlakeAutoRetryEnqueuesBoundedRetryAndEnforcesCap(t *testing.T) {
 	mem, handlers, ctx, sliceRef, baseCommit, cleanup := setupCarryoverTestEnv(t, "flake-cap", map[string]string{
-		"/acme/.gitslice/automations.yaml": `version: 1
+		"/acme/.gitslice/config.yaml": `version: 1
 automations:
   unit:
     on: [changeset.created, changeset.updated]
@@ -269,6 +269,7 @@ drained:
 		t.Fatalf("retry summary = %q, want auto-retry 1/1 with category=%s", run2.GetSummary(), FlakeCategoryContainerStartup)
 	}
 
+	handlers.Check.WaitFlakeRetries()
 	history := handlers.Check.FlakeRetryHistory(cs.Id, ps1.Id, "unit")
 	if len(history) != 1 || history[0].RetryRunID != run2ID || history[0].Category != FlakeCategoryContainerStartup {
 		t.Fatalf("FlakeRetryHistory = %+v, want 1 container_startup record", history)
@@ -313,7 +314,7 @@ doneCheck:
 
 func TestFlakeAutoRetryDeterministicFailureFailsFastImmediately(t *testing.T) {
 	mem, handlers, ctx, sliceRef, baseCommit, cleanup := setupCarryoverTestEnv(t, "flake-det", map[string]string{
-		"/acme/.gitslice/automations.yaml": `version: 1
+		"/acme/.gitslice/config.yaml": `version: 1
 automations:
   unit:
     on: [changeset.created, changeset.updated]
@@ -386,7 +387,7 @@ done:
 
 func TestFlakeAutoRetrySkipsOptionalChecksWhenRequiredOnly(t *testing.T) {
 	mem, handlers, ctx, sliceRef, baseCommit, cleanup := setupCarryoverTestEnv(t, "flake-opt", map[string]string{
-		"/acme/.gitslice/automations.yaml": `version: 1
+		"/acme/.gitslice/config.yaml": `version: 1
 automations:
   opt-lint:
     on: [changeset.created, changeset.updated]
@@ -450,7 +451,7 @@ drained:
 
 func TestFlakeAutoRetryExternalCIStartTimeoutWithHook(t *testing.T) {
 	mem, handlers, ctx, sliceRef, baseCommit, cleanup := setupCarryoverTestEnv(t, "flake-ext", map[string]string{
-		"/acme/.gitslice/automations.yaml": `version: 1
+		"/acme/.gitslice/config.yaml": `version: 1
 automations:
   gh-ci:
     on: [changeset.created, changeset.updated]
@@ -549,7 +550,7 @@ func TestNilDispatcherCheckServicesDoNotShareFlakePolicy(t *testing.T) {
 
 func TestFlakeAutoRetryConfigurableMaxRetriesAndConcurrentRaceSafety(t *testing.T) {
 	mem, handlers, ctx, sliceRef, baseCommit, cleanup := setupCarryoverTestEnv(t, "flake-conc", map[string]string{
-		"/acme/.gitslice/automations.yaml": `version: 1
+		"/acme/.gitslice/config.yaml": `version: 1
 automations:
   unit:
     on: [changeset.created, changeset.updated]

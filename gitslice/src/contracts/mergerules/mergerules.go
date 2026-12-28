@@ -55,8 +55,12 @@ const (
 	// Newest takes the new base's version: the one that landed last
 	// (lockfiles, generated files).
 	Newest Strategy = "newest"
-	// Ours keeps the change's version.
+	// Ours keeps the change's version when a 3-way text merge conflicts.
 	Ours Strategy = "ours"
+	// LWW (last-writer-wins) always takes the incoming writer's operation
+	// (write or delete) without 3-way merging, so text, binary, add/add, and
+	// modify/delete races on matching paths never emit conflicts.
+	LWW Strategy = "lww"
 	// Recheck never blindly trusts a clean 3-way text merge: overlapping
 	// edits still conflict, and even a clean text merge requires verification
 	// checks to pass on the post-merge tree before submitting.
@@ -94,21 +98,28 @@ type File struct {
 	Rules         []Rule
 }
 
-type rawFile struct {
-	Version       int   `yaml:"version"`
-	MergeOnSubmit *bool `yaml:"merge_on_submit"`
-	Rules         []struct {
-		Paths               []string `yaml:"paths"`
-		Merge               string   `yaml:"merge"`
-		Recheck             []string `yaml:"recheck"`
-		Command             string   `yaml:"command"`
-		Check               string   `yaml:"check"`
-		RecheckOnBaseChange bool     `yaml:"recheck_on_base_change"`
-	} `yaml:"rules"`
+type rawRule struct {
+	Paths               []string `yaml:"paths"`
+	Merge               string   `yaml:"merge"`
+	Recheck             []string `yaml:"recheck"`
+	Command             string   `yaml:"command"`
+	Check               string   `yaml:"check"`
+	RecheckOnBaseChange bool     `yaml:"recheck_on_base_change"`
 }
 
-// Parse reads the rules file of folder dir (an absolute slice path such as
-// /acme/app).
+type rawFile struct {
+	Version       int       `yaml:"version"`
+	MergeOnSubmit *bool     `yaml:"merge_on_submit"`
+	Rules         []rawRule `yaml:"rules"`
+}
+
+type rawUnifiedSection struct {
+	MergeOnSubmit *bool     `yaml:"merge_on_submit"`
+	Rules         []rawRule `yaml:"rules"`
+}
+
+// Parse reads the legacy .gitslice/merge.yaml file of folder dir (such as
+// //acme/app; internally /acme/app).
 func Parse(dir string, data []byte) (*File, error) {
 	var raw rawFile
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -119,12 +130,78 @@ func Parse(dir string, data []byte) (*File, error) {
 	if raw.Version != 1 {
 		return nil, fmt.Errorf("%s/%s: version must be 1", strings.TrimSuffix(dir, "/"), ConfigName)
 	}
+	return buildFile(dir, raw.MergeOnSubmit, raw.Rules)
+}
+
+// ParseConfig extracts and validates the merge section from a unified
+// .gitslice/config.yaml document for folder dir. Returns (nil, false, nil)
+// when the merge section is absent.
+func ParseConfig(dir string, data []byte) (*File, bool, error) {
+	env, err := gitslicecfg.ParseUnifiedEnvelope(data)
+	if err != nil {
+		return nil, false, err
+	}
+	if env.Merge == nil {
+		return nil, false, nil
+	}
+	f, err := ParseUnifiedNode(dir, env.Merge)
+	if err != nil {
+		return nil, false, err
+	}
+	return f, true, nil
+}
+
+// ParseUnifiedNode parses the raw YAML node of the top-level "merge" section
+// inside .gitslice/config.yaml. Accepts either a mapping with merge_on_submit
+// and rules, or a bare sequence of merge rules.
+func ParseUnifiedNode(dir string, node *yaml.Node) (*File, error) {
+	cfgLabel := strings.TrimSuffix(dir, "/") + "/" + gitslicecfg.UnifiedConfigPath
+	resolved, err := gitslicecfg.CloneNodeWithoutAliases(node)
+	if err != nil {
+		return nil, fmt.Errorf("%s: merge: %w", cfgLabel, err)
+	}
+	if resolved == nil || resolved.Kind == 0 {
+		return buildFile(dir, nil, nil)
+	}
+	switch resolved.Kind {
+	case yaml.SequenceNode:
+		var rules []rawRule
+		if err := gitslicecfg.DecodeNodeStrict(resolved, &rules); err != nil {
+			return nil, fmt.Errorf("%s: merge: %w", cfgLabel, err)
+		}
+		return buildFile(dir, nil, rules)
+	case yaml.MappingNode:
+		var sec rawUnifiedSection
+		if err := gitslicecfg.DecodeNodeStrict(resolved, &sec); err != nil {
+			return nil, fmt.Errorf("%s: merge: %w", cfgLabel, err)
+		}
+		return buildFile(dir, sec.MergeOnSubmit, sec.Rules)
+	default:
+		return nil, fmt.Errorf("%s: merge must be a mapping or list of rules", cfgLabel)
+	}
+}
+
+// ParseFile parses the merge section from a unified .gitslice/config.yaml.
+func ParseFile(configPath string, data []byte) (*File, bool, error) {
+	if !gitslicecfg.IsUnifiedConfigPath(configPath) {
+		return nil, false, fmt.Errorf("unsupported merge config path %q (use %s)", configPath, gitslicecfg.UnifiedConfigPath)
+	}
+	dir := gitslicecfg.ConfigDir(configPath, gitslicecfg.UnifiedConfigName)
+	return ParseConfig(dir, data)
+}
+
+// IsConfigPath reports whether p is a unified .gitslice/config.yaml path.
+func IsConfigPath(p string) bool {
+	return gitslicecfg.IsUnifiedConfigPath(p)
+}
+
+func buildFile(dir string, mergeOnSubmit *bool, rawRules []rawRule) (*File, error) {
 	out := &File{Dir: dir}
-	if raw.MergeOnSubmit != nil {
-		v := *raw.MergeOnSubmit
+	if mergeOnSubmit != nil {
+		v := *mergeOnSubmit
 		out.MergeOnSubmit = &v
 	}
-	for i, r := range raw.Rules {
+	for i, r := range rawRules {
 		if len(r.Paths) == 0 {
 			return nil, fmt.Errorf("rule %d: paths is required", i+1)
 		}
@@ -154,6 +231,8 @@ func Parse(dir string, data []byte) (*File, error) {
 			s = Newest
 		case mergeRaw == string(Ours):
 			s = Ours
+		case mergeRaw == string(LWW):
+			s = LWW
 		case mergeRaw == string(Recheck):
 			s = Recheck
 		case mergeRaw == string(Regenerate):
@@ -169,7 +248,7 @@ func Parse(dir string, data []byte) (*File, error) {
 			}
 			chk = inlineCheck
 		default:
-			return nil, fmt.Errorf("rule %d: merge must be ast, line, fail, union, newest, ours, recheck, regenerate, or regenerate:<check>, not %q", i+1, r.Merge)
+			return nil, fmt.Errorf("rule %d: merge must be ast, line, fail, union, newest, ours, lww, recheck, regenerate, or regenerate:<check>, not %q", i+1, r.Merge)
 		}
 
 		if s == Regenerate {
@@ -275,15 +354,16 @@ func (f *File) MatchBaseChangeRecheck(p string) (Rule, bool) {
 	return rule, true
 }
 
-// ConfigPaths are the rules files that could apply to p, nearest first,
-// bounded at /<account>/.gitslice/merge.yaml.
+// ConfigPaths returns the unified config files that could apply to p, nearest first,
+// bounded at //<account>/.gitslice/config.yaml.
 func ConfigPaths(p string) []string {
-	return gitslicecfg.ConfigPaths("", p, ConfigName)
+	return gitslicecfg.UnifiedConfigPaths("", p)
 }
 
-// NewResolver creates a memoized Resolver[*File] for .gitslice/merge.yaml.
+// NewResolver creates a memoized Resolver[*File] that resolves the merge
+// section strictly from .gitslice/config.yaml.
 func NewResolver(read gitslicecfg.ReadConfigFunc) *gitslicecfg.Resolver[*File] {
-	return gitslicecfg.NewResolver(ConfigName, read, Parse)
+	return gitslicecfg.NewSectionResolver(read, ParseConfig)
 }
 
 // LookupWithResolver finds the nearest merge rules file in treeID via resolver
@@ -310,15 +390,16 @@ func LookupRuleWithResolver(ctx context.Context, resolver *gitslicecfg.Resolver[
 	return MatchedRule{Dir: f.Dir, Rule: r}, true, nil
 }
 
-// LookupMergeOnSubmitWithResolver walks candidate .gitslice/merge.yaml files
-// above p (nearest-first, bounded at /<account>) and returns the first explicit
+// LookupMergeOnSubmitWithResolver walks candidate folders above p
+// (nearest-first, bounded at //<account>), checking .gitslice/config.yaml first
+// with legacy .gitslice/merge.yaml fallback, and returns the first explicit
 // merge_on_submit setting. ok is false when no ancestor sets merge_on_submit.
 func LookupMergeOnSubmitWithResolver(ctx context.Context, resolver *gitslicecfg.Resolver[*File], treeID, account, p string) (enabled bool, ok bool, err error) {
 	if resolver == nil {
 		return false, false, nil
 	}
-	for _, cfgPath := range gitslicecfg.ConfigPaths(account, p, ConfigName) {
-		f, exists, loadErr := resolver.Resolve(ctx, treeID, cfgPath)
+	for _, dir := range gitslicecfg.FolderSpine(account, p) {
+		_, f, exists, loadErr := resolver.ResolveInDir(ctx, treeID, dir)
 		if loadErr != nil {
 			return false, false, loadErr
 		}

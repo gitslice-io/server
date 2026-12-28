@@ -26,7 +26,9 @@ func (s *RunnerService) ringDaemon(ctx context.Context, daemonID string, queued 
 		return
 	}
 	ringCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), doorbellRingTimeout)
+	s.ringWG.Add(1)
 	go func() {
+		defer s.ringWG.Done()
 		defer cancel()
 		var err error
 		for attempt, wait := range []time.Duration{0, time.Second, 4 * time.Second} {
@@ -41,9 +43,12 @@ func (s *RunnerService) ringDaemon(ctx context.Context, daemonID string, queued 
 			}
 			var listening int
 			if listening, err = s.doorbell.Ring(ringCtx, daemonID, queued); err == nil {
-				if listening == 0 && len(s.hub.Conns(daemonID)) == 0 && !s.dispatcher.onDemand[daemonID] {
+				onDemand := s.dispatcher != nil && s.dispatcher.onDemand[daemonID]
+				if listening == 0 && len(s.hub.Conns(daemonID)) == 0 && !onDemand {
 					if !s.daemonConnectedElsewhere(ringCtx, daemonID) {
-						_ = s.Agents.SetDaemonStandby(ringCtx, daemonID, time.Time{})
+						if serr := s.Agents.SetDaemonStandby(ringCtx, daemonID, time.Time{}); serr == nil {
+							s.notifyRunnerUpdated(ringCtx, "", daemonID)
+						}
 					}
 				}
 				return
@@ -52,6 +57,51 @@ func (s *RunnerService) ringDaemon(ctx context.Context, daemonID string, queued 
 		}
 		slog.Warn("could not ring the doorbell; the daemon finds its runs at its next poll", "daemon_id", daemonID, "error", err)
 	}()
+}
+
+// wakeAutomationRunners rings the doorbell for detached online runners serving
+// queued.Account whose labels/harnesses match queued, so runners in standby
+// wake immediately without waking unrelated runners on the same account.
+func (s *RunnerService) wakeAutomationRunners(ctx context.Context, queued storage.AutomationRun) {
+	if s == nil || s.doorbell == nil || s.Agents == nil {
+		return
+	}
+	account := strings.TrimSpace(queued.Account)
+	if account == "" {
+		return
+	}
+	daemons := accountAssociatedDaemons(ctx, account, s.Agents, s.Slices)
+	if len(daemons) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(daemons))
+	for _, d := range daemons {
+		if id := strings.TrimSpace(d.GetId()); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	owners, _ := s.Agents.DaemonSubjects(ctx, ids)
+	seen := map[string]struct{}{}
+	for _, d := range daemons {
+		if d == nil || d.GetStatus() != "online" || isEventsOnlyDaemonRuntime(d.GetRuntime()) {
+			continue
+		}
+		id := strings.TrimSpace(d.GetId())
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if s.hub != nil && len(s.hub.Conns(id)) > 0 {
+			continue
+		}
+		if !daemonMatchesAutomationRun(d, owners[id], queued) {
+			continue
+		}
+		seen[id] = struct{}{}
+		s.ringDaemon(ctx, id, 1)
+	}
 }
 
 // daemonConnectedElsewhere reports whether daemonID appears to be actively

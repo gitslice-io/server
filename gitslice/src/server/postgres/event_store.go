@@ -42,14 +42,53 @@ func appendEvent(ctx context.Context, db dbtx, event storage.Event) (*storage.Ev
 	}
 	_, err = db.ExecContext(ctx, `
 		insert into webhook_events(id, kind, slice_id, actor_subject_id, changeset_id, patchset_id, commit_id,
-			target_ref, tag_name, check_run_id, changed_paths, data, created_at)
-		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			target_ref, tag_name, check_run_id, issue_id, changed_paths, data, created_at)
+		values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 	`, event.ID, event.Kind, event.SliceID, event.ActorSubjectID, event.ChangesetID, event.PatchsetID, event.CommitID,
-		event.TargetRef, event.TagName, event.CheckRunID, paths, event.Data, event.CreatedAt)
+		event.TargetRef, event.TagName, event.CheckRunID, event.IssueID, paths, event.Data, event.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &event, nil
+}
+
+// appendEventIdempotentTx inserts an event inside tx, ignoring duplicate event
+// IDs (ON CONFLICT DO NOTHING / INSERT IGNORE) so deterministic fire identities
+// (such as cron schedule occurrences) cannot create duplicate webhook_events.
+func appendEventIdempotentTx(ctx context.Context, db *sql.DB, tx *sql.Tx, event storage.Event) (*storage.Event, bool, error) {
+	if event.ID == "" {
+		id, err := objectid.RandomID("evt")
+		if err != nil {
+			return nil, false, err
+		}
+		event.ID = id
+	}
+	paths, err := json.Marshal(nonNil(event.ChangedPaths))
+	if err != nil {
+		return nil, false, err
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	insertSQL := upsertDoNothingValuesSQL(
+		dialectForDB(db),
+		"webhook_events",
+		[]string{
+			"id", "kind", "slice_id", "actor_subject_id", "changeset_id", "patchset_id", "commit_id",
+			"target_ref", "tag_name", "check_run_id", "issue_id", "changed_paths", "data", "created_at",
+		},
+		[]string{"$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14"},
+		[]string{"id"},
+	)
+	res, err := tx.ExecContext(ctx, insertSQL,
+		event.ID, event.Kind, event.SliceID, event.ActorSubjectID, event.ChangesetID, event.PatchsetID, event.CommitID,
+		event.TargetRef, event.TagName, event.CheckRunID, event.IssueID, paths, event.Data, event.CreatedAt,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	n, _ := res.RowsAffected()
+	return &event, n > 0, nil
 }
 
 func appendEventsTx(ctx context.Context, tx *sql.Tx, events []storage.Event) error {
@@ -59,9 +98,9 @@ func appendEventsTx(ctx context.Context, tx *sql.Tx, events []storage.Event) err
 	var b strings.Builder
 	b.WriteString(`
 		insert into webhook_events(id, kind, slice_id, actor_subject_id, changeset_id, patchset_id, commit_id,
-			target_ref, tag_name, check_run_id, changed_paths, data, created_at)
+			target_ref, tag_name, check_run_id, issue_id, changed_paths, data, created_at)
 		values `)
-	args := make([]any, 0, len(events)*13)
+	args := make([]any, 0, len(events)*14)
 	baseTime := time.Now().UTC().Truncate(time.Microsecond)
 	for i, event := range events {
 		if event.ID == "" {
@@ -84,12 +123,12 @@ func appendEventsTx(ctx context.Context, tx *sql.Tx, events []storage.Event) err
 		}
 		base := len(args) + 1
 		b.WriteString(fmt.Sprintf(
-			"($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d)",
-			base, base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10, base+11, base+12,
+			"($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d)",
+			base, base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10, base+11, base+12, base+13,
 		))
 		args = append(args,
 			event.ID, event.Kind, event.SliceID, event.ActorSubjectID, event.ChangesetID, event.PatchsetID, event.CommitID,
-			event.TargetRef, event.TagName, event.CheckRunID, paths, event.Data, createdAt,
+			event.TargetRef, event.TagName, event.CheckRunID, event.IssueID, paths, event.Data, createdAt,
 		)
 	}
 	_, err := tx.ExecContext(ctx, b.String(), args...)
@@ -105,9 +144,9 @@ func (s *EventStore) ClaimEvents(ctx context.Context, limit int, lease time.Dura
 	return inTx(ctx, s.db, func(tx *sql.Tx) ([]storage.Event, error) {
 		rows, err := tx.QueryContext(ctx, `
 			select id, kind, slice_id, actor_subject_id, changeset_id, patchset_id, commit_id, target_ref,
-				tag_name, check_run_id, changed_paths, data, created_at
+				tag_name, check_run_id, issue_id, changed_paths, data, created_at
 			from webhook_events
-			where fanned_out_at is null and (lease_until is null or lease_until < $2)
+			where fanned_out_at is null and failed_at is null and (lease_until is null or lease_until < $2)
 			order by created_at, id
 			limit $1
 			for update skip locked
@@ -122,7 +161,7 @@ func (s *EventStore) ClaimEvents(ctx context.Context, limit int, lease time.Dura
 			var event storage.Event
 			var paths []byte
 			if err := rows.Scan(&event.ID, &event.Kind, &event.SliceID, &event.ActorSubjectID, &event.ChangesetID, &event.PatchsetID, &event.CommitID,
-				&event.TargetRef, &event.TagName, &event.CheckRunID, &paths, &event.Data, &event.CreatedAt); err != nil {
+				&event.TargetRef, &event.TagName, &event.CheckRunID, &event.IssueID, &paths, &event.Data, &event.CreatedAt); err != nil {
 				return nil, err
 			}
 			if len(paths) > 0 {
@@ -159,9 +198,61 @@ func (s *EventStore) CompleteEvent(ctx context.Context, eventID string) error {
 	return err
 }
 
-func (s *EventStore) PruneEvents(ctx context.Context, before time.Time) error {
-	_, err := s.db.ExecContext(ctx, `delete from webhook_events where fanned_out_at is not null and fanned_out_at < $1`, before)
+const (
+	defaultMaxEventAttempts = 10
+	maxEventErrorBytes      = 2000
+)
+
+func (s *EventStore) FailEvent(ctx context.Context, eventID, errMsg string, maxAttempts int) error {
+	if maxAttempts <= 0 {
+		maxAttempts = defaultMaxEventAttempts
+	}
+	errMsg = strings.TrimSpace(errMsg)
+	if len(errMsg) > maxEventErrorBytes {
+		errMsg = errMsg[:maxEventErrorBytes]
+	}
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+		update webhook_events
+		set failed_at = case when attempts + 1 >= $3 then $4 else failed_at end,
+		    lease_until = case when attempts + 1 >= $3 then null else lease_until end,
+		    attempts = attempts + 1,
+		    last_error = $2
+		where id = $1 and fanned_out_at is null and failed_at is null
+	`, eventID, errMsg, maxAttempts, now)
 	return err
+}
+
+const pruneEventsBatchSize = 1000
+
+func (s *EventStore) PruneEvents(ctx context.Context, before time.Time) error {
+	cutoff := before.UTC()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ids, err := querySlice(ctx, s.db, scanString, `
+			select id
+			from webhook_events
+			where (fanned_out_at is not null and fanned_out_at < $1)
+			   or (failed_at is not null and failed_at < $1)
+			order by created_at asc, id asc
+			limit $2
+		`, cutoff, pruneEventsBatchSize)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		inSQL, inArgs := inClauseStrings(1, ids)
+		if _, err := s.db.ExecContext(ctx, `delete from webhook_events where id in (`+inSQL+`)`, inArgs...); err != nil {
+			return err
+		}
+		if len(ids) < pruneEventsBatchSize {
+			return nil
+		}
+	}
 }
 
 func nonNil(values []string) []string {

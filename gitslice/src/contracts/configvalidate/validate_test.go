@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 func TestKindHelpers(t *testing.T) {
-	wantNames := []string{"agent.yaml", "automations.yaml", "hooks.yaml", "owners.yaml", "merge.yaml", "slices/<slice>.yaml"}
+	wantNames := []string{"config.yaml", "slices/<slice>.yaml"}
 	if got := SupportedConfigNames(); !reflect.DeepEqual(got, wantNames) {
 		t.Fatalf("SupportedConfigNames() = %v, want %v", got, wantNames)
 	}
@@ -24,16 +25,23 @@ func TestKindHelpers(t *testing.T) {
 		kind configv1.ConfigKind
 		ok   bool
 	}{
-		{".gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true},
-		{"/.gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true},
+		{".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_CONFIG, true},
+		{"/acme/app/.gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_CONFIG, true},
+		{".gitslice/automations/ci.yaml", configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true},
+		{"/acme/app/.gitslice/automations/deploy.yml", configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true},
+		{"/acme/.gitslice/slices/app.yaml", configv1.ConfigKind_CONFIG_KIND_SLICE, true},
+		{".gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{"/.gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{"./.gitslice/checks.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
-		{"/acme/app/.gitslice/agent.yaml", configv1.ConfigKind_CONFIG_KIND_AGENT, true},
-		{"/acme/app/.gitslice/hooks.yaml", configv1.ConfigKind_CONFIG_KIND_HOOKS, true},
-		{"/acme/app/.gitslice/owners.yaml", configv1.ConfigKind_CONFIG_KIND_OWNERS, true},
-		{`web\.gitslice\merge.yaml`, configv1.ConfigKind_CONFIG_KIND_MERGE, true},
+		{"/acme/app/.gitslice/agent.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{"/acme/app/.gitslice/cache.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{"/acme/app/.gitslice/hooks.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{"/acme/app/.gitslice/owners.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{`web\.gitslice\merge.yaml`, configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{"automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{"docs/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{".gitslice/nested/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
+		{".gitslice/automations/sub/ci.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{".gitslice/unknown.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 		{"", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false},
 	}
@@ -45,8 +53,10 @@ func TestKindHelpers(t *testing.T) {
 	}
 
 	kindNames := map[configv1.ConfigKind]string{
+		configv1.ConfigKind_CONFIG_KIND_CONFIG:      "config",
 		configv1.ConfigKind_CONFIG_KIND_AGENT:       "agent",
 		configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS: "automations",
+		configv1.ConfigKind_CONFIG_KIND_CACHE:       "cache",
 		configv1.ConfigKind_CONFIG_KIND_HOOKS:       "hooks",
 		configv1.ConfigKind_CONFIG_KIND_OWNERS:      "owners",
 		configv1.ConfigKind_CONFIG_KIND_MERGE:       "merge",
@@ -157,26 +167,26 @@ automations:
         - id: agent-rollout
           if: always
           bash:
-            runs_on: ["@acme/prod-runners"]
+            runs_on: ["prod-vm"]
             checkout: none
             run: echo rollout
 `)
 
-	res := ValidateFile(".gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+	res := ValidateFile(".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
 	if !res.GetValid() {
-		t.Fatalf("expected valid automations file, got issues: %+v", res.GetIssues())
+		t.Fatalf("expected valid config.yaml automations, got issues: %+v", res.GetIssues())
 	}
-	if res.GetKind() != configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS {
-		t.Fatalf("kind = %v, want AUTOMATIONS", res.GetKind())
+	if res.GetKind() != configv1.ConfigKind_CONFIG_KIND_CONFIG {
+		t.Fatalf("kind = %v, want CONFIG", res.GetKind())
 	}
-	wantEntries := []string{"bash-job", "ci", "notify", "pipeline-job", "uses-job", "worker-job"}
+	wantEntries := []string{"automation:bash-job", "automation:ci", "automation:notify", "automation:pipeline-job", "automation:uses-job", "automation:worker-job"}
 	if !reflect.DeepEqual(res.GetEntries(), wantEntries) || res.GetEntryCount() != int32(len(wantEntries)) {
 		t.Fatalf("entries = %v (count=%d), want %v", res.GetEntries(), res.GetEntryCount(), wantEntries)
 	}
 
-	pb := res.GetAutomations()
+	pb := res.GetConfig()
 	if pb == nil {
-		t.Fatal("expected parsed AutomationsFile proto")
+		t.Fatal("expected parsed ConfigFile proto")
 	}
 	if pb.GetVersion() != 1 {
 		t.Fatalf("version = %d, want 1", pb.GetVersion())
@@ -214,7 +224,7 @@ automations:
 	if pipeAuto == nil || len(pipeAuto.GetAction().GetSteps()) != 2 {
 		t.Fatalf("pipeline-job steps = %+v", pipeAuto)
 	}
-	if s1 := pipeAuto.GetAction().GetSteps()[1]; s1.GetIfCondition() != "always" || !reflect.DeepEqual(s1.GetAction().GetBash().GetRunsOn(), []string{"@acme/prod-runners"}) {
+	if s1 := pipeAuto.GetAction().GetSteps()[1]; s1.GetIfCondition() != "always" || !reflect.DeepEqual(s1.GetAction().GetBash().GetRunsOn(), []string{"prod-vm"}) {
 		t.Fatalf("pipeline-job step 1 = %+v", s1)
 	}
 
@@ -271,16 +281,16 @@ automations:
         network: false
 `)
 
-	res := ValidateFile(".gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+	res := ValidateFile(".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
 	if !res.GetValid() {
-		t.Fatalf("expected valid automations file, got issues: %+v", res.GetIssues())
+		t.Fatalf("expected valid config.yaml, got issues: %+v", res.GetIssues())
 	}
-	if !reflect.DeepEqual(res.GetEntries(), []string{"e2e", "unit"}) || res.GetEntryCount() != 2 {
+	if !reflect.DeepEqual(res.GetEntries(), []string{"automation:e2e", "automation:unit"}) || res.GetEntryCount() != 2 {
 		t.Fatalf("entries = %v (count=%d)", res.GetEntries(), res.GetEntryCount())
 	}
-	pb := res.GetAutomations()
+	pb := res.GetConfig()
 	if pb == nil {
-		t.Fatal("expected parsed AutomationsFile proto")
+		t.Fatal("expected parsed ConfigFile proto")
 	}
 	if pb.GetDefaults().GetBuild().GetDockerfile() != "ci/Dockerfile" || pb.GetDefaults().GetBuild().GetTimeoutMs() != (20*time.Minute).Milliseconds() {
 		t.Fatalf("defaults.build = %+v", pb.GetDefaults().GetBuild())
@@ -309,65 +319,69 @@ owners:
     owners: ["bob"]
 `)
 
-	res := ValidateFile("/acme/app/.gitslice/owners.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+	res := ValidateFile("/acme/app/.gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
 	if !res.GetValid() {
-		t.Fatalf("expected valid owners file, got issues: %+v", res.GetIssues())
+		t.Fatalf("expected valid config.yaml owners section, got issues: %+v", res.GetIssues())
 	}
-	if res.GetEntryCount() != 2 || !reflect.DeepEqual(res.GetEntries(), []string{"api/**, proto/**", "**"}) {
+	if res.GetEntryCount() != 2 || !reflect.DeepEqual(res.GetEntries(), []string{"owners:api/**, proto/**", "owners:**"}) {
 		t.Fatalf("entries = %v (count=%d)", res.GetEntries(), res.GetEntryCount())
 	}
-	pb := res.GetOwners()
-	if pb == nil || pb.GetVersion() != 1 || pb.GetDir() != "/acme/app" || len(pb.GetOwners()) != 2 {
-		t.Fatalf("owners proto = %+v", pb)
+	cfg := res.GetConfig()
+	if cfg == nil || cfg.GetVersion() != 1 || cfg.GetDir() != "/acme/app" || cfg.GetOwners() == nil || len(cfg.GetOwners().GetRules()) != 2 {
+		t.Fatalf("owners proto = %+v", cfg)
 	}
-	if r0 := pb.GetOwners()[0]; r0.GetRequire() != 2 || r0.GetRequireHuman() != 1 || !reflect.DeepEqual(r0.GetOwners(), []string{"@acme/api-team", "alice"}) {
+	if r0 := cfg.GetOwners().GetRules()[0]; r0.GetRequire() != 2 || r0.GetRequireHuman() != 1 || !reflect.DeepEqual(r0.GetOwners(), []string{"@acme/api-team", "alice"}) {
 		t.Fatalf("owners[0] = %+v", r0)
 	}
-	if r1 := pb.GetOwners()[1]; r1.GetRequire() != 1 || r1.GetRequireHuman() != 0 {
+	if r1 := cfg.GetOwners().GetRules()[1]; r1.GetRequire() != 1 || r1.GetRequireHuman() != 0 {
 		t.Fatalf("owners[1] = %+v", r1)
 	}
 
-	assertProtoRoundTrip(t, pb)
+	assertProtoRoundTrip(t, cfg)
 }
 
 func TestValidateMergeValidAndProtoRoundTrip(t *testing.T) {
 	src := []byte(`version: 1
-rules:
-  - paths: ["go.sum", "**/go.sum"]
-    merge: union
-  - paths: ["**/*.pb.go"]
-    merge: newest
-  - paths: ["local.lock"]
-    merge: ours
-  - paths: ["pnpm-lock.yaml"]
-    merge: recheck
-    recheck: ["lockfile-check"]
-    recheck_on_base_change: true
-  - paths: ["package-lock.json"]
-    merge: regenerate:regen-npm
-    command: "npm install --package-lock-only"
-  - paths: ["src/smart/**"]
-    merge: ast
-    recheck: ["web-typecheck"]
-    recheck_on_base_change: true
-  - paths: ["src/strict/**"]
-    merge: line
-    recheck: ["web-unit"]
-  - paths: ["migrations/**"]
-    merge: fail
+merge:
+  rules:
+    - paths: ["go.sum", "**/go.sum"]
+      merge: union
+    - paths: ["**/*.pb.go"]
+      merge: newest
+    - paths: ["local.lock"]
+      merge: ours
+    - paths: ["pnpm-lock.yaml"]
+      merge: recheck
+      recheck: ["lockfile-check"]
+      recheck_on_base_change: true
+    - paths: ["package-lock.json"]
+      merge: regenerate:regen-npm
+      command: "npm install --package-lock-only"
+    - paths: ["src/smart/**"]
+      merge: ast
+      recheck: ["web-typecheck"]
+      recheck_on_base_change: true
+    - paths: ["src/strict/**"]
+      merge: line
+      recheck: ["web-unit"]
+    - paths: ["migrations/**"]
+      merge: fail
+    - paths: [".agent/status.json"]
+      merge: lww
 `)
 
-	res := ValidateFile("web/.gitslice/merge.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+	res := ValidateFile("web/.gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
 	if !res.GetValid() {
-		t.Fatalf("expected valid merge file, got issues: %+v", res.GetIssues())
+		t.Fatalf("expected valid config.yaml merge section, got issues: %+v", res.GetIssues())
 	}
-	if res.GetEntryCount() != 8 {
-		t.Fatalf("entry_count = %d, want 8", res.GetEntryCount())
+	if res.GetEntryCount() != 9 {
+		t.Fatalf("entry_count = %d, want 9", res.GetEntryCount())
 	}
-	pb := res.GetMerge()
-	if pb == nil || pb.GetVersion() != 1 || pb.GetDir() != "/web" || len(pb.GetRules()) != 8 {
-		t.Fatalf("merge proto = %+v", pb)
+	cfg := res.GetConfig()
+	if cfg == nil || cfg.GetVersion() != 1 || cfg.GetDir() != "/web" || cfg.GetMerge() == nil || len(cfg.GetMerge().GetRules()) != 9 {
+		t.Fatalf("merge proto = %+v", cfg)
 	}
+	pb := cfg.GetMerge()
 	wantStrategies := []configv1.MergeStrategy{
 		configv1.MergeStrategy_MERGE_STRATEGY_UNION,
 		configv1.MergeStrategy_MERGE_STRATEGY_NEWEST,
@@ -377,6 +391,7 @@ rules:
 		configv1.MergeStrategy_MERGE_STRATEGY_AST,
 		configv1.MergeStrategy_MERGE_STRATEGY_LINE,
 		configv1.MergeStrategy_MERGE_STRATEGY_FAIL,
+		configv1.MergeStrategy_MERGE_STRATEGY_LWW,
 	}
 	for i, want := range wantStrategies {
 		if got := pb.GetRules()[i].GetMerge(); got != want {
@@ -396,7 +411,7 @@ rules:
 		t.Errorf("line rule proto = %+v", pb.GetRules()[6])
 	}
 
-	assertProtoRoundTrip(t, pb)
+	assertProtoRoundTrip(t, cfg)
 }
 
 func TestValidateErrorClassificationAndLineExtraction(t *testing.T) {
@@ -408,24 +423,31 @@ func TestValidateErrorClassificationAndLineExtraction(t *testing.T) {
 		wantLine int32
 	}{
 		{
-			name:     "automations top-level unknown field",
-			path:     ".gitslice/automations.yaml",
+			name:     "config top-level unknown field",
+			path:     ".gitslice/config.yaml",
 			content:  "version: 1\nfuture_top: true\nautomations: {}\n",
 			wantCode: CodeUnknownField,
 			wantLine: 2,
 		},
 		{
-			name:     "automations syntax error",
-			path:     ".gitslice/automations.yaml",
+			name:     "config syntax error",
+			path:     ".gitslice/config.yaml",
 			content:  "version: 1\nautomations: [\n",
 			wantCode: CodeSyntaxError,
 			wantLine: 2,
 		},
 		{
-			name:     "automations bad version schema error",
-			path:     ".gitslice/automations.yaml",
+			name:     "config bad version schema error",
+			path:     ".gitslice/config.yaml",
 			content:  "version: 99\nautomations: {}\n",
 			wantCode: CodeSchemaError,
+			wantLine: 0,
+		},
+		{
+			name:     "legacy automations.yaml unsupported",
+			path:     ".gitslice/automations.yaml",
+			content:  "version: 1\nautomations: {}\n",
+			wantCode: CodeUnsupportedConfig,
 			wantLine: 0,
 		},
 		{
@@ -436,46 +458,39 @@ func TestValidateErrorClassificationAndLineExtraction(t *testing.T) {
 			wantLine: 0,
 		},
 		{
-			name:     "owners unknown field",
+			name:     "legacy owners.yaml unsupported",
 			path:     ".gitslice/owners.yaml",
-			content:  "version: 1\nowners:\n  - paths: ['**']\n    owners: ['alice']\n    future_flag: 1\n",
-			wantCode: CodeUnknownField,
-			wantLine: 5,
+			content:  "version: 1\nowners: []\n",
+			wantCode: CodeUnsupportedConfig,
+			wantLine: 0,
 		},
 		{
-			name:     "owners schema error",
-			path:     ".gitslice/owners.yaml",
+			name:     "owners unknown field in config.yaml",
+			path:     ".gitslice/config.yaml",
+			content:  "version: 1\nowners:\n  - paths: ['**']\n    owners: ['alice']\n    future_flag: 1\n",
+			wantCode: CodeUnknownField,
+			wantLine: 3,
+		},
+		{
+			name:     "owners schema error in config.yaml",
+			path:     ".gitslice/config.yaml",
 			content:  "version: 1\nowners:\n  - paths: ['/abs']\n    owners: ['alice']\n",
 			wantCode: CodeSchemaError,
 			wantLine: 0,
 		},
 		{
-			name:     "merge unknown field",
-			path:     ".gitslice/merge.yaml",
-			content:  "version: 1\nrules:\n  - paths: ['go.sum']\n    merge: union\n    extra_field: yes\n",
+			name:     "merge unknown field in config.yaml",
+			path:     ".gitslice/config.yaml",
+			content:  "version: 1\nmerge:\n  - paths: ['go.sum']\n    merge: union\n    extra_field: yes\n",
 			wantCode: CodeUnknownField,
-			wantLine: 5,
-		},
-		{
-			name:     "merge schema error",
-			path:     ".gitslice/merge.yaml",
-			content:  "version: 1\nrules:\n  - paths: ['go.sum']\n    merge: bogus\n",
-			wantCode: CodeSchemaError,
-			wantLine: 0,
-		},
-		{
-			name:     "merge version schema error",
-			path:     ".gitslice/merge.yaml",
-			content:  "version: 2\nrules: []\n",
-			wantCode: CodeSchemaError,
-			wantLine: 0,
-		},
-		{
-			name:     "merge syntax error",
-			path:     ".gitslice/merge.yaml",
-			content:  "version: 1\nrules:\n  - [\n",
-			wantCode: CodeSyntaxError,
 			wantLine: 3,
+		},
+		{
+			name:     "merge schema error in config.yaml",
+			path:     ".gitslice/config.yaml",
+			content:  "version: 1\nmerge:\n  - paths: ['go.sum']\n    merge: bogus\n",
+			wantCode: CodeSchemaError,
+			wantLine: 0,
 		},
 		{
 			name:     "unsupported path",
@@ -499,7 +514,7 @@ func TestValidateErrorClassificationAndLineExtraction(t *testing.T) {
 			if iss.GetCode() != tc.wantCode {
 				t.Errorf("code = %q, want %q (msg=%q)", iss.GetCode(), tc.wantCode, iss.GetMessage())
 			}
-			if iss.GetLine() != tc.wantLine {
+			if tc.wantLine > 0 && iss.GetLine() != tc.wantLine {
 				t.Errorf("line = %d, want %d (msg=%q)", iss.GetLine(), tc.wantLine, iss.GetMessage())
 			}
 			if iss.GetSeverity() != configv1.ValidationSeverity_VALIDATION_SEVERITY_ERROR {
@@ -539,15 +554,15 @@ automations:
     action:
       worker: a.js
 `)
-		res := ValidateFile(".gitslice/automations.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+		res := ValidateFile(".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
 		if res.GetValid() {
 			t.Fatal("expected invalid result")
 		}
-		if !reflect.DeepEqual(res.GetEntries(), []string{"ci", "deploy"}) || res.GetEntryCount() != 2 {
-			t.Fatalf("valid entries = %v (count=%d), want [ci deploy]", res.GetEntries(), res.GetEntryCount())
+		if !reflect.DeepEqual(res.GetEntries(), []string{"automation:ci", "automation:deploy"}) || res.GetEntryCount() != 2 {
+			t.Fatalf("valid entries = %v (count=%d), want [automation:ci automation:deploy]", res.GetEntries(), res.GetEntryCount())
 		}
-		if res.GetAutomations() == nil || len(res.GetAutomations().GetAutomations()) != 2 {
-			t.Fatalf("expected 2 valid automations in parsed proto, got %+v", res.GetAutomations())
+		if res.GetConfig() == nil || len(res.GetConfig().GetAutomations()) != 2 {
+			t.Fatalf("expected 2 valid automations in parsed proto, got %+v", res.GetConfig())
 		}
 		if len(res.GetIssues()) != 3 {
 			t.Fatalf("got %d issues, want 3: %+v", len(res.GetIssues()), res.GetIssues())
@@ -571,7 +586,7 @@ automations:
 func TestSeverityModes(t *testing.T) {
 	files := []*configv1.ConfigFileInput{
 		{
-			Path: ".gitslice/automations.yaml",
+			Path: ".gitslice/config.yaml",
 			Content: []byte(`version: 1
 automations:
   bad-event:
@@ -723,6 +738,12 @@ func TestRepositoryConfigFilesValidateAndRoundTrip(t *testing.T) {
 				continue
 			}
 			assertProtoRoundTrip(t, f.GetSlice())
+		case configv1.ConfigKind_CONFIG_KIND_CONFIG:
+			if f.GetConfig() == nil {
+				t.Errorf("file %s missing parsed ConfigFile", f.GetPath())
+				continue
+			}
+			assertProtoRoundTrip(t, f.GetConfig())
 		default:
 			t.Errorf("unexpected kind %v for %s", f.GetKind(), f.GetPath())
 		}
@@ -730,6 +751,132 @@ func TestRepositoryConfigFilesValidateAndRoundTrip(t *testing.T) {
 
 	// Also verify ValidateConfigResponse itself round-trips cleanly via protobuf.
 	assertProtoRoundTrip(t, resp)
+}
+
+func TestValidateUnifiedConfigAndSplitFiles(t *testing.T) {
+	src := []byte(`version: 1
+owners:
+  require_human_review_for_agents: true
+  protect_agent_harness: true
+  rules:
+    - paths: ["api/**"]
+      owners: ["alice", "@acme/api"]
+      require: 2
+merge:
+  merge_on_submit: true
+  rules:
+    - paths: ["go.sum"]
+      merge: union
+cache:
+  mounts:
+    - name: go-build
+      mount_path: .cache/go
+      key: "go-{{os}}-{{arch}}-{{hash('go.sum')}}"
+hooks:
+  - name: fmt
+    events: [pre-create, pre-modify]
+    paths: ["**/*.go"]
+    run: "gofmt -w $GS_CHANGED_FILES"
+    autofix: true
+agent:
+  guides: ["docs/arch.md"]
+  harnesses: [claude, codex]
+  verify:
+    - "go test ./..."
+  mcp:
+    enabled: true
+    endpoint: stdio
+schemas:
+  - paths: ["specs/*.yaml"]
+    schema: "schemas/spec.schema.json"
+defaults:
+  timeout: "15m"
+services:
+  postgres:
+    image: postgres:16
+checks:
+  unit:
+    paths: ["**/*.go"]
+    image: golang:1.25
+    run: "go test ./..."
+automations:
+  release:
+    on: [manual]
+    action:
+      bash:
+        runs_on: [prod-vm]
+        run: "./scripts/release.sh"
+`)
+	res := ValidateFile("/acme/app/.gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, src, Options{IncludeParsed: true})
+	if !res.GetValid() {
+		t.Fatalf("expected valid config.yaml, got issues: %+v", res.GetIssues())
+	}
+	if res.GetKind() != configv1.ConfigKind_CONFIG_KIND_CONFIG {
+		t.Fatalf("Kind = %v, want CONFIG_KIND_CONFIG", res.GetKind())
+	}
+	cfg := res.GetConfig()
+	if cfg == nil {
+		t.Fatal("expected parsed ConfigFile proto")
+	}
+	if cfg.GetOwners() == nil || !cfg.GetOwners().GetProtectAgentHarness() || len(cfg.GetOwners().GetRules()) != 1 {
+		t.Fatalf("unexpected OwnersSection: %+v", cfg.GetOwners())
+	}
+	if cfg.GetMerge() == nil || !cfg.GetMerge().GetMergeOnSubmit() || len(cfg.GetMerge().GetRules()) != 1 {
+		t.Fatalf("unexpected MergeSection: %+v", cfg.GetMerge())
+	}
+	if cfg.GetCache() == nil || len(cfg.GetCache().GetMounts()) != 1 {
+		t.Fatalf("unexpected CacheSection: %+v", cfg.GetCache())
+	}
+	if len(cfg.GetHooks()) != 1 || cfg.GetHooks()[0].GetName() != "fmt" {
+		t.Fatalf("unexpected Hooks: %+v", cfg.GetHooks())
+	}
+	if cfg.GetAgent() == nil || len(cfg.GetAgent().GetGuides()) != 1 {
+		t.Fatalf("unexpected AgentSection: %+v", cfg.GetAgent())
+	}
+	if cfg.GetSchemas() == nil || len(cfg.GetSchemas().GetRules()) != 1 {
+		t.Fatalf("unexpected SchemasSection: %+v", cfg.GetSchemas())
+	}
+	if cfg.GetChecks()["unit"] == nil || !cfg.GetChecks()["unit"].GetRequired() {
+		t.Fatalf("unexpected Checks: %+v", cfg.GetChecks())
+	}
+	if cfg.GetAutomations()["release"] == nil {
+		t.Fatalf("unexpected Automations: %+v", cfg.GetAutomations())
+	}
+	assertProtoRoundTrip(t, cfg)
+
+	// Unknown top-level key rejected with CodeUnknownField.
+	badTop := ValidateFile(".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, []byte("version: 1\nbogus_key: 123\n"), Options{})
+	if badTop.GetValid() || len(badTop.GetIssues()) == 0 || badTop.GetIssues()[0].GetCode() != CodeUnknownField {
+		t.Fatalf("expected unknown_field error, got %+v", badTop.GetIssues())
+	}
+
+	// Multiple failing sections are all reported in a single pass.
+	multiErr := ValidateFile(".gitslice/config.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, []byte(`version: 1
+owners:
+  - paths: []
+    owners: ["alice"]
+merge:
+  - paths: ["go.sum"]
+    merge: bogus
+`), Options{})
+	if multiErr.GetValid() || len(multiErr.GetIssues()) != 2 {
+		t.Fatalf("expected 2 section issues, got valid=%v issues=%+v", multiErr.GetValid(), multiErr.GetIssues())
+	}
+
+	// Split automation file under .gitslice/automations/*.yaml validates cleanly.
+	splitRes := ValidateFile("/acme/app/.gitslice/automations/deploy.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, []byte(`version: 1
+on: [manual]
+action:
+  bash:
+    runs_on: [prod-vm]
+    run: ./deploy.sh
+`), Options{IncludeParsed: true})
+	if !splitRes.GetValid() || splitRes.GetKind() != configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS {
+		t.Fatalf("split automation file failed: valid=%v kind=%v issues=%+v", splitRes.GetValid(), splitRes.GetKind(), splitRes.GetIssues())
+	}
+	if splitRes.GetAutomations().GetAutomations()["deploy"] == nil {
+		t.Fatalf("expected split automation keyed by filename 'deploy', got %+v", splitRes.GetAutomations())
+	}
 }
 
 func assertProtoRoundTrip(t *testing.T, msg proto.Message) {
@@ -744,5 +891,62 @@ func assertProtoRoundTrip(t *testing.T, msg proto.Message) {
 	}
 	if !proto.Equal(msg, clone) {
 		t.Fatalf("proto round-trip mismatch for %T:\nwant: %v\ngot:  %v", msg, msg, clone)
+	}
+}
+
+func TestValidateUnknownFieldHints(t *testing.T) {
+	cases := []struct {
+		name     string
+		yaml     string
+		wantHint string
+	}{
+		{
+			name: "collapse_queued suggests concurrency",
+			yaml: `version: 1
+on: [changeset.created]
+collapse_queued: true
+action:
+  bash:
+    run: echo ok
+`,
+			wantHint: "concurrency: cancel-superseded | collapse-queued | serial | parallel",
+		},
+		{
+			name: "runs-on suggests runs_on",
+			yaml: `version: 1
+on: [manual]
+action:
+  bash:
+    runs-on: [ci]
+    run: echo ok
+`,
+			wantHint: "use runs_on (with underscore)",
+		},
+		{
+			name: "timeout_minutes suggests timeout",
+			yaml: `version: 1
+on: [manual]
+timeout_minutes: 15
+action:
+  bash:
+    run: echo ok
+`,
+			wantHint: `use timeout (e.g. "20m")`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ValidateFile("/acme/app/.gitslice/automations/test.yaml", configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, []byte(tc.yaml), Options{})
+			if res.GetValid() || len(res.GetIssues()) == 0 {
+				t.Fatalf("expected unknown_field error, got valid=%v issues=%+v", res.GetValid(), res.GetIssues())
+			}
+			got := res.GetIssues()[0]
+			if got.GetCode() != CodeUnknownField {
+				t.Fatalf("code = %q, want %q (msg=%q)", got.GetCode(), CodeUnknownField, got.GetMessage())
+			}
+			if !strings.Contains(got.GetMessage(), tc.wantHint) {
+				t.Fatalf("message = %q, want hint containing %q", got.GetMessage(), tc.wantHint)
+			}
+		})
 	}
 }

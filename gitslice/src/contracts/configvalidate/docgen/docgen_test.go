@@ -18,9 +18,21 @@ func TestExtractConfigDocs(t *testing.T) {
 		bySlug[f.Slug] = f
 	}
 
-	for _, slug := range []string{"agent", "automations", "hooks", "merge", "owners"} {
+	if len(files) != 2 || files[0].Filename != "config.yaml" || files[1].Filename != "slices/<slice>.yaml" {
+		t.Fatalf("expected [config.yaml, slices/<slice>.yaml] in extracted docs, got %+v", files)
+	}
+
+	for _, slug := range []string{"config", "slice"} {
 		if _, ok := bySlug[slug]; !ok {
 			t.Fatalf("missing generated config file for slug %q", slug)
+		}
+	}
+
+	cfgDoc := bySlug["config"]
+	cfgTopKeys := fieldKeys(cfgDoc.Objects[0].Fields)
+	for _, want := range []string{"version", "owners", "merge", "cache", "hooks", "agent", "schemas", "defaults", "services", "checks", "automations"} {
+		if !slices.Contains(cfgTopKeys, want) {
+			t.Errorf("ConfigFile missing expected top-level YAML key %q (got %v)", want, cfgTopKeys)
 		}
 	}
 
@@ -36,10 +48,9 @@ func TestExtractConfigDocs(t *testing.T) {
 		}
 	}
 
-	// Automations Action should inline uses + with, and Step should inline Action without steps.
-	auto := bySlug["automations"]
+	// ConfigFile nested objects: Action should inline uses + with, Step should inline Action without steps, MergeRule should use lowercase strategy names.
 	objByName := map[string]ConfigObjectDocData{}
-	for _, obj := range auto.Objects {
+	for _, obj := range cfgDoc.Objects {
 		objByName[obj.MessageName] = obj
 	}
 
@@ -64,9 +75,8 @@ func TestExtractConfigDocs(t *testing.T) {
 	}
 
 	// MergeRule.merge should use lowercase YAML strategy names.
-	merge := bySlug["merge"]
 	var mergeField *ConfigFieldDocData
-	for _, obj := range merge.Objects {
+	for _, obj := range cfgDoc.Objects {
 		if obj.MessageName == "MergeRule" {
 			for i := range obj.Fields {
 				if obj.Fields[i].Key == "merge" {

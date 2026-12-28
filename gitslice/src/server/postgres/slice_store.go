@@ -28,6 +28,13 @@ func (s *SliceStore) readDB() *sql.DB {
 	return s.db
 }
 
+func (s *SliceStore) readDBFor(ctx context.Context) *sql.DB {
+	if storage.UsePrimaryRead(ctx) {
+		return s.db
+	}
+	return s.readDB()
+}
+
 func sliceSelectColumnsFor(d sqldb.Dialect) string {
 	poolExpr := `coalesce((select json_agg(json_build_array(p.daemon_id, coalesce(nullif(d.label, ''), d.name, p.daemon_id)) order by p.position, p.added_at) from slice_ci_daemons p left join agent_daemons d on d.id = p.daemon_id where p.slice_id = slices.id), '[]'::json)`
 	aliasExpr := `coalesce((select json_agg(slug order by slug) from slice_aliases where slice_id = slices.id), '[]'::json)`
@@ -39,7 +46,7 @@ func sliceSelectColumnsFor(d sqldb.Dialect) string {
 		slices.id, accounts.slug as account_slug, slices.slug as slice_slug, slices.version, slices.definition_hash,
 		coalesce(slices.ci_daemon_id, '') as ci_daemon_id, coalesce((select coalesce(nullif(d.label, ''), d.name) from agent_daemons d where d.id = slices.ci_daemon_id), '') as ci_daemon_name,
 		slices.visibility, slices.included_paths, slices.required_approvals, slices.required_human_approvals, slices.approvers_group,
-		(slices.archived_at is not null) as is_archived, coalesce(slices.description, '') as description, slices.merge_on_submit,
+		(slices.archived_at is not null) as is_archived, coalesce(slices.description, '') as description, slices.merge_on_submit, coalesce(slices.merge_queue_mode, 'off') as merge_queue_mode,
 		` + poolExpr + ` as ci_daemons_json,
 		` + aliasExpr + ` as aliases_json`
 }
@@ -139,6 +146,9 @@ func (s *SliceStore) CreateDefinition(ctx context.Context, subjectID string, ref
 	}
 
 	id, err := inTx(ctx, s.db, func(tx *sql.Tx) (string, error) {
+		if err := verifyExpectedAccountRefFromContextTx(ctx, tx, s.db, ref.Account); err != nil {
+			return "", err
+		}
 		var accountID string
 		err := tx.QueryRowContext(ctx, `select id from accounts where slug = $1`, ref.Account).Scan(&accountID)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -382,6 +392,9 @@ func (s *SliceStore) UpdateDefinition(ctx context.Context, subjectID, sliceID, e
 	nextVersion := current.Definition.Version + 1
 	nextHash := definitionHashWithApprovers(sliceID, nextVersion, validated.IncludedPaths, validated.Visibility, validated.RequiredApprovals, validated.RequiredHumanApprovals, validated.Approvers)
 	if err := execInTx(ctx, s.db, func(tx *sql.Tx) error {
+		if err := verifyExpectedAccountRefFromContextTx(ctx, tx, s.db, current.GetRef().GetAccount()); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
 			update slices
 			set version = $1,
@@ -478,7 +491,7 @@ func (s *SliceStore) CoveringIDsByPath(ctx context.Context, changedPaths []strin
 	byPrefix := map[string][]string{}
 	if err := sqldb.ChunkSlice(prefixes, 1000, func(chunk []string) error {
 		inSQL, args := inClauseStrings(1, chunk)
-		rows, err := s.db.QueryContext(ctx, `
+		rows, err := s.readDBFor(ctx).QueryContext(ctx, `
 			select prefix, slice_id
 			from slice_included_paths
 			where prefix in (`+inSQL+`)
@@ -574,13 +587,13 @@ func scanSliceDefinitionVersion(row scanner) (*corev1.SliceDefinitionVersion, er
 
 func scanSlice(row scanner) (*corev1.Slice, error) {
 	var (
-		id, account, slug, definitionHash, ciDaemonID, ciDaemonName, visibility, approvers, description string
-		archived, mergeOnSubmit                                                                         bool
-		version                                                                                         int64
-		requiredApprovals, requiredHumanApprovals                                                       int32
-		includedJSON, poolJSON, formerNamesJSON                                                         []byte
+		id, account, slug, definitionHash, ciDaemonID, ciDaemonName, visibility, approvers, description, mergeQueueMode string
+		archived, mergeOnSubmit                                                                                         bool
+		version                                                                                                         int64
+		requiredApprovals, requiredHumanApprovals                                                                       int32
+		includedJSON, poolJSON, formerNamesJSON                                                                         []byte
 	)
-	err := row.Scan(&id, &account, &slug, &version, &definitionHash, &ciDaemonID, &ciDaemonName, &visibility, &includedJSON, &requiredApprovals, &requiredHumanApprovals, &approvers, &archived, &description, &mergeOnSubmit, &poolJSON, &formerNamesJSON)
+	err := row.Scan(&id, &account, &slug, &version, &definitionHash, &ciDaemonID, &ciDaemonName, &visibility, &includedJSON, &requiredApprovals, &requiredHumanApprovals, &approvers, &archived, &description, &mergeOnSubmit, &mergeQueueMode, &poolJSON, &formerNamesJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -608,6 +621,9 @@ func scanSlice(row scanner) (*corev1.Slice, error) {
 		daemonIDs = append(daemonIDs, member[0])
 		daemonNames = append(daemonNames, member[1])
 	}
+	if mergeQueueMode == "" {
+		mergeQueueMode = storage.MergeQueueModeOff
+	}
 	return &corev1.Slice{
 		CiDaemonIds:    daemonIDs,
 		CiDaemonNames:  daemonNames,
@@ -620,6 +636,7 @@ func scanSlice(row scanner) (*corev1.Slice, error) {
 		Archived:       archived,
 		Description:    description,
 		MergeOnSubmit:  mergeOnSubmit,
+		MergeQueueMode: mergeQueueMode,
 		Definition: &corev1.SliceDefinition{
 			SliceId:                id,
 			Version:                version,
@@ -634,12 +651,13 @@ func scanSlice(row scanner) (*corev1.Slice, error) {
 
 // ListAllSlices returns every active (and optionally archived) slice across all accounts.
 func (s *SliceStore) ListAllSlices(ctx context.Context, includeArchived bool) ([]*corev1.Slice, error) {
-	d := dialectForDB(s.db)
+	db := s.readDB()
+	d := dialectForDB(db)
 	where := "where slices.deleted_at is null"
 	if !includeArchived {
 		where += " and slices.archived_at is null"
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := db.QueryContext(ctx, `
 		select `+sliceSelectColumnsFor(d)+`
 		from slices
 		join accounts on accounts.id = slices.account_id
@@ -661,7 +679,7 @@ func (s *SliceStore) ListAllSlices(ctx context.Context, includeArchived bool) ([
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.hydrateSlices(ctx, out); err != nil {
+	if err := s.hydrateSlicesWith(ctx, db, out); err != nil {
 		return nil, err
 	}
 	return out, nil

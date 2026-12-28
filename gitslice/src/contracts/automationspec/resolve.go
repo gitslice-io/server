@@ -24,6 +24,14 @@ type TreeReader interface {
 	ReadFile(ctx context.Context, rootTreeID, logicalPath string) ([]byte, error)
 }
 
+// DirLister is an optional extension of TreeReader that lists canonical file
+// paths directly under dirPath (e.g. "/account/dir/.gitslice/automations").
+// When implemented, ResolveChangesetBash also loads split automation files from
+// .gitslice/automations/*.yaml.
+type DirLister interface {
+	ListDir(ctx context.Context, rootTreeID, dirPath string) ([]string, error)
+}
+
 // LocalMatch is an automation matched against a local workspace's changed paths.
 type LocalMatch struct {
 	ID         string
@@ -32,7 +40,9 @@ type LocalMatch struct {
 	Automation Automation
 }
 
-// ResolveChangesetBash reads .gitslice/automations.yaml along the folder spines
+// ResolveChangesetBash reads .gitslice/config.yaml (falling back to legacy
+// .gitslice/automations.yaml when absent or without automations/checks) plus
+// any optional .gitslice/automations/*.yaml split files along the folder spines
 // of changedPaths and returns matching changeset-triggered action.bash
 // automations, sorted by ID.
 func ResolveChangesetBash(ctx context.Context, tree TreeReader, rootTreeID, account, ref string, changedPaths []string) ([]LocalMatch, error) {
@@ -60,18 +70,14 @@ func ResolveChangesetBash(ctx context.Context, tree TreeReader, rootTreeID, acco
 
 	var matches []LocalMatch
 	for _, folder := range folders {
-		file := folder + "/" + FileName
-		data, err := tree.ReadFile(ctx, rootTreeID, file)
-		if errors.Is(err, ErrNotFound) {
+		loaded, err := LoadFolder(ctx, tree, rootTreeID, account, folder, ErrNotFound)
+		if err != nil {
+			return nil, err
+		}
+		if loaded == nil || loaded.File == nil || len(loaded.File.Automations) == 0 {
 			continue
 		}
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", file, err)
-		}
-		parsed, _, err := ParsePartial(data)
-		if err != nil {
-			continue
-		}
+		parsed := loaded.File
 		names := make([]string, 0, len(parsed.Automations))
 		for name := range parsed.Automations {
 			names = append(names, name)
@@ -79,6 +85,10 @@ func ResolveChangesetBash(ctx context.Context, tree TreeReader, rootTreeID, acco
 		sort.Strings(names)
 		for _, name := range names {
 			a := parsed.Automations[name]
+			if !a.IsEnabled() {
+				continue
+			}
+			ApplyFolderDockerfileDefault(&a, loaded.HasDockerfile)
 			if a.Action.Kind != ActionBash || a.Action.Bash == nil {
 				continue
 			}
@@ -123,10 +133,39 @@ func hasChangesetTrigger(on []string) bool {
 	return false
 }
 
-// RefMatches compares target refs, where "main" stands for refs/global/main.
+// isCanonicalAccountMainRef reports whether ref is a strictly canonical
+// per-account main ref ("refs/accounts/<account-slug>/main").
+func isCanonicalAccountMainRef(ref string) bool {
+	const (
+		prefix = "refs/accounts/"
+		suffix = "/main"
+	)
+	if !strings.HasPrefix(ref, prefix) || !strings.HasSuffix(ref, suffix) {
+		return false
+	}
+	slug := ref[len(prefix) : len(ref)-len(suffix)]
+	if slug == "" || len(slug) > 63 || slug[0] == '-' || slug[len(slug)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(slug); i++ {
+		c := slug[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// RefMatches compares target refs against configured patterns. Short name
+// "main" matches refs/global/main, refs/heads/main, and canonical per-account
+// main refs (refs/accounts/<account>/main).
 func RefMatches(refs []string, ref string) bool {
 	for _, r := range refs {
 		if r == ref || "refs/global/"+r == ref || "refs/heads/"+r == ref {
+			return true
+		}
+		if r == "main" && isCanonicalAccountMainRef(ref) {
 			return true
 		}
 	}

@@ -79,10 +79,15 @@ func (b *backendAdapter) Agents() storage.AgentStore                { return b.D
 func (b *backendAdapter) Checks() storage.CheckStore                { return b.DB.Checks() }
 func (b *backendAdapter) Automations() storage.AutomationStore      { return b.DB.Automations() }
 func (b *backendAdapter) Events() storage.EventStore                { return b.DB.Events() }
+func (b *backendAdapter) DomainEvents() storage.DomainEventStore    { return b.DB.DomainEvents() }
 func (b *backendAdapter) Blames() storage.BlameStore                { return b.DB.Blames() }
 func (b *backendAdapter) GitMirrors() storage.GitMirrorStore        { return b.DB.GitMirrors() }
-func (b *backendAdapter) Feedback() storage.FeedbackStore           { return b.DB.Feedback() }
+func (b *backendAdapter) Issues() storage.IssueStore                { return b.DB.Issues() }
+func (b *backendAdapter) Releases() storage.ReleaseStore            { return b.DB.Releases() }
+func (b *backendAdapter) CodeIntel() storage.CodeIntelStore         { return b.DB.CodeIntel() }
 func (b *backendAdapter) Notifications() storage.NotificationStore  { return b.DB.Notifications() }
+func (b *backendAdapter) Caches() storage.CacheStore                { return b.DB.Caches() }
+func (b *backendAdapter) Projectors() storage.ProjectorStore        { return b.DB.Projectors() }
 func (b *backendAdapter) PackedObjects() packed.Index               { return b.DB.PackedObjects() }
 func (b *backendAdapter) Coordinator() storage.LeaseCoordinator     { return b.DB.Coordinator() }
 

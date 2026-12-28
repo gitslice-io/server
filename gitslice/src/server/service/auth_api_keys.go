@@ -56,6 +56,10 @@ func (s *AuthService) CreateApiKey(ctx context.Context, req *corev1.CreateApiKey
 	if req.GetMaxChangesets() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "max_changesets must be non-negative")
 	}
+	lowerPurpose := strings.ToLower(strings.TrimSpace(req.GetPurpose()))
+	if strings.HasPrefix(lowerPurpose, "automation:") || strings.HasPrefix(lowerPurpose, "trigger:") {
+		return nil, status.Error(codes.InvalidArgument, "purpose prefixes \"automation:\" and \"trigger:\" are reserved")
+	}
 	maxRole, err := storage.NormalizeAPIKeyMaxRole(req.GetMaxRole())
 	if err != nil {
 		return nil, grpcError(err)
@@ -152,9 +156,9 @@ func (s *AuthService) resolveRequestedKeySlices(ctx context.Context, subjectID s
 }
 
 // resolveRequestedKeyWritePaths resolves write_paths globs into canonical repo
-// path globs. Patterns starting with '/' are normalized directly; relative
-// patterns are expanded against the single slice's included path when exactly
-// one single-prefix slice was requested.
+// path globs. Patterns starting with '//' (or '/') are normalized directly;
+// relative patterns are expanded against the single slice's included path when
+// exactly one single-prefix slice was requested.
 func resolveRequestedKeyWritePaths(rawPaths []string, resolvedSlices []*corev1.Slice) ([]string, error) {
 	if len(rawPaths) == 0 {
 		return nil, nil
@@ -176,7 +180,7 @@ func resolveRequestedKeyWritePaths(rawPaths []string, resolvedSlices []*corev1.S
 			continue
 		}
 		if singlePrefix == "" {
-			return nil, status.Errorf(codes.InvalidArgument, "write_path %q must start with '/' (or specify a single --slice with one included path)", trimmed)
+			return nil, status.Errorf(codes.InvalidArgument, "write_path %q must start with '//' (or '/') (or specify a single --slice with one included path)", trimmed)
 		}
 		trimmed = strings.TrimPrefix(trimmed, "./")
 		if "/"+trimmed == singlePrefix || strings.HasPrefix("/"+trimmed, singlePrefix+"/") {

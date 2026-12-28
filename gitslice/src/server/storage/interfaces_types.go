@@ -177,6 +177,7 @@ type CheckRunInput struct {
 	Provenance      string
 	Status          string
 	AutomationRunID string
+	IsPreview       bool
 }
 
 // PatchsetSecretAllowance records that a reviewer allowed a specific
@@ -203,6 +204,7 @@ type PatchsetCIAllowance struct {
 // ChangesetListFilter narrows and pages a list of changesets.
 type ChangesetListFilter struct {
 	Slice           *corev1.SliceRef
+	Slices          []*corev1.SliceRef
 	Statuses        []string
 	Query           string
 	AuthorSubjectID string

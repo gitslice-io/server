@@ -32,11 +32,14 @@ func mountConnectServices(mount func(string, http.Handler), handlers *service.Ha
 	mount(corev1connect.NewAutomationRunServiceHandler(connectAutomationRunServiceAdapter{svc: handlers.AutomationRun}, automationRunOpts...))
 	mount(corev1connect.NewAutomationServiceHandler(connectAutomationServiceAdapter{svc: handlers.Automation}, opts...))
 	mount(corev1connect.NewBlobServiceHandler(connectBlobServiceAdapter{svc: handlers.Blob}, opts...))
+	mount(corev1connect.NewCacheServiceHandler(connectCacheServiceAdapter{svc: handlers.Cache}, opts...))
 	mount(corev1connect.NewChangesetServiceHandler(connectChangesetServiceAdapter{svc: handlers.Changeset}, opts...))
 	mount(corev1connect.NewChangesetStackServiceHandler(connectChangesetStackServiceAdapter{svc: handlers.Stack}, opts...))
 	mount(corev1connect.NewCheckServiceHandler(connectCheckServiceAdapter{svc: handlers.Check}, opts...))
-	mount(corev1connect.NewFeedbackServiceHandler(connectFeedbackServiceAdapter{svc: handlers.Feedback}, opts...))
+	mount(corev1connect.NewCodeIntelServiceHandler(connectCodeIntelServiceAdapter{svc: handlers.CodeIntel}, opts...))
+	mount(corev1connect.NewIssueServiceHandler(connectIssueServiceAdapter{svc: handlers.Issue}, opts...))
 	mount(corev1connect.NewNotificationServiceHandler(connectNotificationServiceAdapter{svc: handlers.Notification}, opts...))
+	mount(corev1connect.NewReleaseServiceHandler(connectReleaseServiceAdapter{svc: handlers.Release}, opts...))
 	mount(corev1connect.NewRepositoryServiceHandler(connectRepositoryServiceAdapter{svc: handlers.Repository}, opts...))
 	mount(corev1connect.NewRunnerServiceHandler(connectRunnerServiceAdapter{svc: handlers.Runner}, opts...))
 	mount(corev1connect.NewSecretServiceHandler(connectSecretServiceAdapter{svc: handlers.Secret}, opts...))
@@ -188,6 +191,10 @@ func (a connectAuthServiceAdapter) CreateDelegatedAgent(ctx context.Context, req
 	return connectResponse(a.svc.CreateDelegatedAgent(ctx, req.Msg))
 }
 
+func (a connectAuthServiceAdapter) EnrollAgent(ctx context.Context, req *connect.Request[corev1.EnrollAgentRequest]) (*connect.Response[corev1.EnrollAgentResponse], error) {
+	return connectResponse(a.svc.EnrollAgent(ctx, req.Msg))
+}
+
 func (a connectAuthServiceAdapter) CreateAgentInvite(ctx context.Context, req *connect.Request[corev1.CreateAgentInviteRequest]) (*connect.Response[corev1.CreateAgentInviteResponse], error) {
 	return connectResponse(a.svc.CreateAgentInvite(ctx, req.Msg))
 }
@@ -324,6 +331,10 @@ func (a connectAutomationServiceAdapter) ListAutomationRunLogs(ctx context.Conte
 	return connectResponse(a.svc.ListAutomationRunLogs(ctx, req.Msg))
 }
 
+func (a connectAutomationServiceAdapter) ListAutomationRunArtifacts(ctx context.Context, req *connect.Request[corev1.ListAutomationRunArtifactsRequest]) (*connect.Response[corev1.ListAutomationRunArtifactsResponse], error) {
+	return connectResponse(a.svc.ListAutomationRunArtifacts(ctx, req.Msg))
+}
+
 func (a connectAutomationServiceAdapter) RunAutomation(ctx context.Context, req *connect.Request[corev1.RunAutomationRequest]) (*connect.Response[corev1.AutomationRun], error) {
 	return connectResponse(a.svc.RunAutomation(ctx, req.Msg))
 }
@@ -338,6 +349,18 @@ func (a connectAutomationServiceAdapter) CancelAutomationRun(ctx context.Context
 
 func (a connectAutomationServiceAdapter) InspectAutomationTemplate(ctx context.Context, req *connect.Request[corev1.InspectAutomationTemplateRequest]) (*connect.Response[corev1.InspectAutomationTemplateResponse], error) {
 	return connectResponse(a.svc.InspectAutomationTemplate(ctx, req.Msg))
+}
+
+func (a connectAutomationServiceAdapter) ApproveAutomationSliceBinding(ctx context.Context, req *connect.Request[corev1.ApproveAutomationSliceBindingRequest]) (*connect.Response[corev1.AutomationSliceBindingGrant], error) {
+	return connectResponse(a.svc.ApproveAutomationSliceBinding(ctx, req.Msg))
+}
+
+func (a connectAutomationServiceAdapter) RevokeAutomationSliceBinding(ctx context.Context, req *connect.Request[corev1.RevokeAutomationSliceBindingRequest]) (*connect.Response[corev1.RevokeAutomationSliceBindingResponse], error) {
+	return connectResponse(a.svc.RevokeAutomationSliceBinding(ctx, req.Msg))
+}
+
+func (a connectAutomationServiceAdapter) ListAutomationSliceBindings(ctx context.Context, req *connect.Request[corev1.ListAutomationSliceBindingsRequest]) (*connect.Response[corev1.ListAutomationSliceBindingsResponse], error) {
+	return connectResponse(a.svc.ListAutomationSliceBindings(ctx, req.Msg))
 }
 
 type connectBlobServiceAdapter struct {
@@ -366,6 +389,30 @@ func (a connectBlobServiceAdapter) UploadBlobStream(ctx context.Context, stream 
 
 func (a connectBlobServiceAdapter) ReadBlobStream(ctx context.Context, req *connect.Request[corev1.ReadBlobStreamRequest], stream *connect.ServerStream[corev1.ReadBlobChunk]) error {
 	return connectError(a.svc.ReadBlobStream(req.Msg, newConnectServerStream(ctx, stream)))
+}
+
+func (a connectBlobServiceAdapter) ReadBlobs(ctx context.Context, req *connect.Request[corev1.ReadBlobsRequest]) (*connect.Response[corev1.ReadBlobsResponse], error) {
+	return connectResponse(a.svc.ReadBlobs(ctx, req.Msg))
+}
+
+type connectCacheServiceAdapter struct {
+	svc *service.CacheService
+}
+
+func (a connectCacheServiceAdapter) ResolveCache(ctx context.Context, req *connect.Request[corev1.ResolveCacheRequest]) (*connect.Response[corev1.ResolveCacheResponse], error) {
+	return connectResponse(a.svc.ResolveCache(ctx, req.Msg))
+}
+
+func (a connectCacheServiceAdapter) CommitCacheSnapshot(ctx context.Context, req *connect.Request[corev1.CommitCacheSnapshotRequest]) (*connect.Response[corev1.CommitCacheSnapshotResponse], error) {
+	return connectResponse(a.svc.CommitCacheSnapshot(ctx, req.Msg))
+}
+
+func (a connectCacheServiceAdapter) ListCacheSnapshots(ctx context.Context, req *connect.Request[corev1.ListCacheSnapshotsRequest]) (*connect.Response[corev1.ListCacheSnapshotsResponse], error) {
+	return connectResponse(a.svc.ListCacheSnapshots(ctx, req.Msg))
+}
+
+func (a connectCacheServiceAdapter) DeleteCacheSnapshot(ctx context.Context, req *connect.Request[corev1.DeleteCacheSnapshotRequest]) (*connect.Response[corev1.Empty], error) {
+	return connectResponse(a.svc.DeleteCacheSnapshot(ctx, req.Msg))
 }
 
 type connectChangesetServiceAdapter struct {
@@ -432,16 +479,56 @@ func (a connectChangesetServiceAdapter) MovePath(ctx context.Context, req *conne
 	return connectResponse(a.svc.MovePath(ctx, req.Msg))
 }
 
-func (a connectChangesetServiceAdapter) CreatePathIntent(ctx context.Context, req *connect.Request[corev1.CreatePathIntentRequest]) (*connect.Response[corev1.PathIntent], error) {
-	return connectResponse(a.svc.CreatePathIntent(ctx, req.Msg))
+func (a connectChangesetServiceAdapter) EnqueueLand(ctx context.Context, req *connect.Request[corev1.EnqueueLandRequest]) (*connect.Response[corev1.LandQueueEntry], error) {
+	return connectResponse(a.svc.EnqueueLand(ctx, req.Msg))
 }
 
-func (a connectChangesetServiceAdapter) ListPathIntents(ctx context.Context, req *connect.Request[corev1.ListPathIntentsRequest]) (*connect.Response[corev1.ListPathIntentsResponse], error) {
-	return connectResponse(a.svc.ListPathIntents(ctx, req.Msg))
+func (a connectChangesetServiceAdapter) GetLandStatus(ctx context.Context, req *connect.Request[corev1.GetLandStatusRequest]) (*connect.Response[corev1.LandQueueEntry], error) {
+	return connectResponse(a.svc.GetLandStatus(ctx, req.Msg))
 }
 
-func (a connectChangesetServiceAdapter) DeletePathIntent(ctx context.Context, req *connect.Request[corev1.DeletePathIntentRequest]) (*connect.Response[corev1.Empty], error) {
-	return connectResponse(a.svc.DeletePathIntent(ctx, req.Msg))
+func (a connectChangesetServiceAdapter) ListLandQueue(ctx context.Context, req *connect.Request[corev1.ListLandQueueRequest]) (*connect.Response[corev1.ListLandQueueResponse], error) {
+	return connectResponse(a.svc.ListLandQueue(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) CancelLand(ctx context.Context, req *connect.Request[corev1.CancelLandRequest]) (*connect.Response[corev1.LandQueueEntry], error) {
+	return connectResponse(a.svc.CancelLand(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) AttachPatchsetConversation(ctx context.Context, req *connect.Request[corev1.AttachPatchsetConversationRequest]) (*connect.Response[corev1.PatchsetConversationSummary], error) {
+	return connectResponse(a.svc.AttachPatchsetConversation(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) GetPatchsetConversation(ctx context.Context, req *connect.Request[corev1.GetPatchsetConversationRequest]) (*connect.Response[corev1.GetPatchsetConversationResponse], error) {
+	return connectResponse(a.svc.GetPatchsetConversation(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) DeletePatchsetConversation(ctx context.Context, req *connect.Request[corev1.DeletePatchsetConversationRequest]) (*connect.Response[corev1.Empty], error) {
+	return connectResponse(a.svc.DeletePatchsetConversation(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) ListReviewThreads(ctx context.Context, req *connect.Request[corev1.ListReviewThreadsRequest]) (*connect.Response[corev1.ListReviewThreadsResponse], error) {
+	return connectResponse(a.svc.ListReviewThreads(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) CreateReviewThread(ctx context.Context, req *connect.Request[corev1.CreateReviewThreadRequest]) (*connect.Response[corev1.ReviewThread], error) {
+	return connectResponse(a.svc.CreateReviewThread(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) ReplyReviewThread(ctx context.Context, req *connect.Request[corev1.ReplyReviewThreadRequest]) (*connect.Response[corev1.ReviewComment], error) {
+	return connectResponse(a.svc.ReplyReviewThread(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) SetReviewThreadStatus(ctx context.Context, req *connect.Request[corev1.SetReviewThreadStatusRequest]) (*connect.Response[corev1.ReviewThread], error) {
+	return connectResponse(a.svc.SetReviewThreadStatus(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) SubmitChangesetReview(ctx context.Context, req *connect.Request[corev1.SubmitChangesetReviewRequest]) (*connect.Response[corev1.ChangesetReview], error) {
+	return connectResponse(a.svc.SubmitChangesetReview(ctx, req.Msg))
+}
+
+func (a connectChangesetServiceAdapter) ListChangesetReviews(ctx context.Context, req *connect.Request[corev1.ListChangesetReviewsRequest]) (*connect.Response[corev1.ListChangesetReviewsResponse], error) {
+	return connectResponse(a.svc.ListChangesetReviews(ctx, req.Msg))
 }
 
 type connectChangesetStackServiceAdapter struct {
@@ -512,20 +599,72 @@ func (a connectCheckServiceAdapter) ApprovePatchsetCI(ctx context.Context, req *
 	return connectResponse(a.svc.ApprovePatchsetCI(ctx, req.Msg))
 }
 
-type connectFeedbackServiceAdapter struct {
-	svc *service.FeedbackService
+type connectCodeIntelServiceAdapter struct {
+	svc *service.CodeIntelService
 }
 
-func (a connectFeedbackServiceAdapter) SubmitFeedback(ctx context.Context, req *connect.Request[corev1.SubmitFeedbackRequest]) (*connect.Response[corev1.Feedback], error) {
-	return connectResponse(a.svc.SubmitFeedback(ctx, req.Msg))
+func (a connectCodeIntelServiceAdapter) UploadCodeIntelIndex(ctx context.Context, req *connect.Request[corev1.UploadCodeIntelIndexRequest]) (*connect.Response[corev1.CodeIntelIndex], error) {
+	return connectResponse(a.svc.UploadCodeIntelIndex(ctx, req.Msg))
 }
 
-func (a connectFeedbackServiceAdapter) ListFeedback(ctx context.Context, req *connect.Request[corev1.ListFeedbackRequest]) (*connect.Response[corev1.ListFeedbackResponse], error) {
-	return connectResponse(a.svc.ListFeedback(ctx, req.Msg))
+func (a connectCodeIntelServiceAdapter) ListCodeIntelIndexes(ctx context.Context, req *connect.Request[corev1.ListCodeIntelIndexesRequest]) (*connect.Response[corev1.ListCodeIntelIndexesResponse], error) {
+	return connectResponse(a.svc.ListCodeIntelIndexes(ctx, req.Msg))
 }
 
-func (a connectFeedbackServiceAdapter) ResolveFeedback(ctx context.Context, req *connect.Request[corev1.ResolveFeedbackRequest]) (*connect.Response[corev1.Feedback], error) {
-	return connectResponse(a.svc.ResolveFeedback(ctx, req.Msg))
+func (a connectCodeIntelServiceAdapter) DeleteCodeIntelIndex(ctx context.Context, req *connect.Request[corev1.DeleteCodeIntelIndexRequest]) (*connect.Response[corev1.Empty], error) {
+	return connectResponse(a.svc.DeleteCodeIntelIndex(ctx, req.Msg))
+}
+
+func (a connectCodeIntelServiceAdapter) GetFileCodeIntel(ctx context.Context, req *connect.Request[corev1.GetFileCodeIntelRequest]) (*connect.Response[corev1.GetFileCodeIntelResponse], error) {
+	return connectResponse(a.svc.GetFileCodeIntel(ctx, req.Msg))
+}
+
+func (a connectCodeIntelServiceAdapter) ResolveSymbol(ctx context.Context, req *connect.Request[corev1.ResolveSymbolRequest]) (*connect.Response[corev1.ResolveSymbolResponse], error) {
+	return connectResponse(a.svc.ResolveSymbol(ctx, req.Msg))
+}
+
+func (a connectCodeIntelServiceAdapter) SearchSymbols(ctx context.Context, req *connect.Request[corev1.SearchSymbolsRequest]) (*connect.Response[corev1.SearchSymbolsResponse], error) {
+	return connectResponse(a.svc.SearchSymbols(ctx, req.Msg))
+}
+
+type connectIssueServiceAdapter struct {
+	svc *service.IssueService
+}
+
+func (a connectIssueServiceAdapter) CreateIssue(ctx context.Context, req *connect.Request[corev1.CreateIssueRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.CreateIssue(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) GetIssue(ctx context.Context, req *connect.Request[corev1.GetIssueRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.GetIssue(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) ListIssues(ctx context.Context, req *connect.Request[corev1.ListIssuesRequest]) (*connect.Response[corev1.ListIssuesResponse], error) {
+	return connectResponse(a.svc.ListIssues(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) UpdateIssue(ctx context.Context, req *connect.Request[corev1.UpdateIssueRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.UpdateIssue(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) CreateIssueComment(ctx context.Context, req *connect.Request[corev1.CreateIssueCommentRequest]) (*connect.Response[corev1.IssueComment], error) {
+	return connectResponse(a.svc.CreateIssueComment(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) ListIssueComments(ctx context.Context, req *connect.Request[corev1.ListIssueCommentsRequest]) (*connect.Response[corev1.ListIssueCommentsResponse], error) {
+	return connectResponse(a.svc.ListIssueComments(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) ClaimIssue(ctx context.Context, req *connect.Request[corev1.ClaimIssueRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.ClaimIssue(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) RenewIssueClaim(ctx context.Context, req *connect.Request[corev1.RenewIssueClaimRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.RenewIssueClaim(ctx, req.Msg))
+}
+
+func (a connectIssueServiceAdapter) ReleaseIssueClaim(ctx context.Context, req *connect.Request[corev1.ReleaseIssueClaimRequest]) (*connect.Response[corev1.Issue], error) {
+	return connectResponse(a.svc.ReleaseIssueClaim(ctx, req.Msg))
 }
 
 type connectNotificationServiceAdapter struct {
@@ -546,6 +685,38 @@ func (a connectNotificationServiceAdapter) MarkAllNotificationsRead(ctx context.
 
 func (a connectNotificationServiceAdapter) WatchEvents(ctx context.Context, req *connect.Request[corev1.WatchEventsRequest], stream *connect.ServerStream[corev1.WatchEvent]) error {
 	return connectError(a.svc.WatchEvents(req.Msg, newConnectServerStream(ctx, stream)))
+}
+
+type connectReleaseServiceAdapter struct {
+	svc *service.ReleaseService
+}
+
+func (a connectReleaseServiceAdapter) CreateRelease(ctx context.Context, req *connect.Request[corev1.CreateReleaseRequest]) (*connect.Response[corev1.Release], error) {
+	return connectResponse(a.svc.CreateRelease(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) GetRelease(ctx context.Context, req *connect.Request[corev1.GetReleaseRequest]) (*connect.Response[corev1.Release], error) {
+	return connectResponse(a.svc.GetRelease(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) ListReleases(ctx context.Context, req *connect.Request[corev1.ListReleasesRequest]) (*connect.Response[corev1.ListReleasesResponse], error) {
+	return connectResponse(a.svc.ListReleases(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) UpdateRelease(ctx context.Context, req *connect.Request[corev1.UpdateReleaseRequest]) (*connect.Response[corev1.Release], error) {
+	return connectResponse(a.svc.UpdateRelease(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) DeleteRelease(ctx context.Context, req *connect.Request[corev1.DeleteReleaseRequest]) (*connect.Response[corev1.Empty], error) {
+	return connectResponse(a.svc.DeleteRelease(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) UploadReleaseAsset(ctx context.Context, req *connect.Request[corev1.UploadReleaseAssetRequest]) (*connect.Response[corev1.ReleaseAsset], error) {
+	return connectResponse(a.svc.UploadReleaseAsset(ctx, req.Msg))
+}
+
+func (a connectReleaseServiceAdapter) DeleteReleaseAsset(ctx context.Context, req *connect.Request[corev1.DeleteReleaseAssetRequest]) (*connect.Response[corev1.Empty], error) {
+	return connectResponse(a.svc.DeleteReleaseAsset(ctx, req.Msg))
 }
 
 type connectRepositoryServiceAdapter struct {
@@ -622,6 +793,14 @@ func (a connectRepositoryServiceAdapter) ImportGitCommitBatch(ctx context.Contex
 
 func (a connectRepositoryServiceAdapter) CompleteGitImport(ctx context.Context, req *connect.Request[corev1.CompleteGitImportRequest]) (*connect.Response[corev1.CompleteGitImportResponse], error) {
 	return connectResponse(a.svc.CompleteGitImport(ctx, req.Msg))
+}
+
+func (a connectRepositoryServiceAdapter) GetGitImportStatus(ctx context.Context, req *connect.Request[corev1.GetGitImportStatusRequest]) (*connect.Response[corev1.GetGitImportStatusResponse], error) {
+	return connectResponse(a.svc.GetGitImportStatus(ctx, req.Msg))
+}
+
+func (a connectRepositoryServiceAdapter) CompareAndSwapFile(ctx context.Context, req *connect.Request[corev1.CompareAndSwapFileRequest]) (*connect.Response[corev1.CompareAndSwapFileResponse], error) {
+	return connectResponse(a.svc.CompareAndSwapFile(ctx, req.Msg))
 }
 
 type connectRunnerServiceAdapter struct {
@@ -764,6 +943,10 @@ func (a connectSliceServiceAdapter) SetSliceMergeOnSubmit(ctx context.Context, r
 	return connectResponse(a.svc.SetSliceMergeOnSubmit(ctx, req.Msg))
 }
 
+func (a connectSliceServiceAdapter) SetSliceMergeQueueMode(ctx context.Context, req *connect.Request[corev1.SetSliceMergeQueueModeRequest]) (*connect.Response[corev1.Slice], error) {
+	return connectResponse(a.svc.SetSliceMergeQueueMode(ctx, req.Msg))
+}
+
 func (a connectSliceServiceAdapter) GetSliceGitMirror(ctx context.Context, req *connect.Request[corev1.GetSliceGitMirrorRequest]) (*connect.Response[corev1.SliceGitMirror], error) {
 	return connectResponse(a.svc.GetSliceGitMirror(ctx, req.Msg))
 }
@@ -778,6 +961,18 @@ func (a connectSliceServiceAdapter) DeleteSliceGitMirror(ctx context.Context, re
 
 func (a connectSliceServiceAdapter) PushSliceGitMirror(ctx context.Context, req *connect.Request[corev1.PushSliceGitMirrorRequest]) (*connect.Response[corev1.SliceGitMirror], error) {
 	return connectResponse(a.svc.PushSliceGitMirror(ctx, req.Msg))
+}
+
+func (a connectSliceServiceAdapter) ReconcileSliceGitMirror(ctx context.Context, req *connect.Request[corev1.ReconcileSliceGitMirrorRequest]) (*connect.Response[corev1.ReconcileSliceGitMirrorResponse], error) {
+	return connectResponse(a.svc.ReconcileSliceGitMirror(ctx, req.Msg))
+}
+
+func (a connectSliceServiceAdapter) SetSliceGitMirrorPaused(ctx context.Context, req *connect.Request[corev1.SetSliceGitMirrorPausedRequest]) (*connect.Response[corev1.SliceGitMirror], error) {
+	return connectResponse(a.svc.SetSliceGitMirrorPaused(ctx, req.Msg))
+}
+
+func (a connectSliceServiceAdapter) DismissSliceGitMirrorAlert(ctx context.Context, req *connect.Request[corev1.DismissSliceGitMirrorAlertRequest]) (*connect.Response[corev1.SliceGitMirror], error) {
+	return connectResponse(a.svc.DismissSliceGitMirrorAlert(ctx, req.Msg))
 }
 
 func (a connectSliceServiceAdapter) CreateTag(ctx context.Context, req *connect.Request[corev1.CreateTagRequest]) (*connect.Response[corev1.Tag], error) {

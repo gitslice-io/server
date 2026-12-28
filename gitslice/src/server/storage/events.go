@@ -18,6 +18,15 @@ const (
 	EventChangesetAbandoned = "changeset.abandoned"
 	EventChangesetMirrored  = "changeset.mirrored"
 	EventCheckRunCompleted  = "check_run.completed"
+	EventIssueCreated       = "issue.created"
+	EventIssueUpdated       = "issue.updated"
+	EventIssueCommented     = "issue.commented"
+	EventIssueLabeled       = "issue.labeled"
+	EventIssueAssigned      = "issue.assigned"
+	EventIssueClosed        = "issue.closed"
+	EventIssueReopened      = "issue.reopened"
+	EventSchedule           = "schedule"
+	EventInboundWebhook     = "webhook"
 )
 
 // Event is something that happened. It holds references; consumers read the
@@ -35,6 +44,7 @@ type Event struct {
 	TargetRef      string
 	TagName        string
 	CheckRunID     string
+	IssueID        string
 	ChangedPaths   []string
 	// Data holds event details that have no object to read later, as JSON
 	// (for example a reported check's name and status).
@@ -44,11 +54,13 @@ type Event struct {
 
 // EventEntities carries pre-loaded domain entities resolved during event
 // fan-out so downstream consumers (such as automations.Engine) do not re-query
-// storage for the same Changeset, Slice, or CheckRun.
+// storage for the same Changeset, Slice, Issue, or CheckRun.
 type EventEntities struct {
-	Slice     *corev1.Slice
-	Changeset *corev1.Changeset
-	CheckRun  *corev1.CheckRun
+	Slice        *corev1.Slice
+	Changeset    *corev1.Changeset
+	CheckRun     *corev1.CheckRun
+	Issue        *corev1.Issue
+	IssueComment *corev1.IssueComment
 }
 
 // EventStore keeps the historical-named webhook_events event log. The table
@@ -62,6 +74,10 @@ type EventStore interface {
 	// CompleteEvent marks an event fanned out after its consumers have been
 	// notified. It is safe to repeat after another claimer's lease expires.
 	CompleteEvent(ctx context.Context, eventID string) error
-	// PruneEvents deletes completed events older than before.
+	// FailEvent increments the failure counter for an event and dead-letters it
+	// (setting failed_at) once attempts reaches maxAttempts so poisoned events
+	// never starve batch capacity forever.
+	FailEvent(ctx context.Context, eventID, errMsg string, maxAttempts int) error
+	// PruneEvents deletes completed or dead-lettered events older than before.
 	PruneEvents(ctx context.Context, before time.Time) error
 }

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"gitslice.io/gitslice/contracts/gitslicecfg"
 	"gitslice.io/gitslice/contracts/mergerules"
 	"gitslice.io/gitslice/contracts/slicemanifest"
 	"gitslice.io/gitslice/core/objectid"
@@ -168,7 +169,7 @@ func (s *SliceService) moveSliceManifest(ctx context.Context, subjectID, account
 	_, err = committer.CommitEditsOnRef(ctx, targetRef, subjectID, []storage.DirectFileEdit{
 		{Op: "delete", Path: oldPath},
 		{Op: "upsert", Path: newPath, BlobID: blobID, ContentHash: contentHash, Size: int64(len(data)), Mode: 0o100644},
-	}, fmt.Sprintf("Rename slice manifest %s:%s -> %s", account, oldSlug, renamed.GetRef().GetSlice()))
+	}, fmt.Sprintf("Rename slice manifest %s/%s -> %s", account, oldSlug, renamed.GetRef().GetSlice()))
 	if err != nil {
 		slog.WarnContext(ctx, "move slice manifest failed", "old", oldPath, "new", newPath, "error", err)
 	}
@@ -192,13 +193,13 @@ func (s *SliceService) deleteSliceManifest(ctx context.Context, subjectID string
 	manifestPath := slicemanifest.ManifestPath(slice.GetRef().GetAccount(), slice.GetRef().GetSlice())
 	_, err = committer.CommitEditsOnRef(ctx, targetRef, subjectID, []storage.DirectFileEdit{
 		{Op: "delete", Path: manifestPath},
-	}, fmt.Sprintf("Remove slice manifest for deleted slice %s:%s", slice.GetRef().GetAccount(), slice.GetRef().GetSlice()))
+	}, fmt.Sprintf("Remove slice manifest for deleted slice %s/%s", slice.GetRef().GetAccount(), slice.GetRef().GetSlice()))
 	if err != nil {
 		slog.WarnContext(ctx, "delete slice manifest failed", "path", manifestPath, "error", err)
 	}
 }
 
-// MigrateAllSliceManifests materializes /<account>/.gitslice/slices/<slice>.yaml
+// MigrateAllSliceManifests materializes //<account>/.gitslice/slices/<slice>.yaml
 // for every existing slice that does not yet have one, and propagates legacy
 // merge_on_submit: true settings into <folder>/.gitslice/merge.yaml.
 // It is strictly idempotent: slices that already have a manifest are skipped.
@@ -288,12 +289,12 @@ func MigrateAllSliceManifests(ctx context.Context, deps SliceManifestMigrationDe
 			} else if errors.Is(getErr, storage.ErrNotFound) {
 				data, mErr := slicemanifest.Marshal(manifestFromSliceAndMirror(sl, mirrorsBySliceID[sl.GetId()]))
 				if mErr != nil {
-					accountFailed = fmt.Errorf("marshal manifest for %s:%s: %w", account, sl.GetRef().GetSlice(), mErr)
+					accountFailed = fmt.Errorf("marshal manifest for %s/%s: %w", account, sl.GetRef().GetSlice(), mErr)
 					break
 				}
 				blobID, contentHash, bErr := storeDirectFileBlob(ctx, deps.Blobs, deps.Objects, data)
 				if bErr != nil {
-					accountFailed = fmt.Errorf("store manifest blob for %s:%s: %w", account, sl.GetRef().GetSlice(), bErr)
+					accountFailed = fmt.Errorf("store manifest blob for %s/%s: %w", account, sl.GetRef().GetSlice(), bErr)
 					break
 				}
 				edits = append(edits, storage.DirectFileEdit{
@@ -310,41 +311,49 @@ func MigrateAllSliceManifests(ctx context.Context, deps SliceManifestMigrationDe
 				break
 			}
 
-			// Propagate legacy merge_on_submit: true into <folder>/.gitslice/merge.yaml.
+			// Propagate legacy merge_on_submit: true into <folder>/.gitslice/config.yaml
+			// unless <folder>/.gitslice/config.yaml already declares merge.merge_on_submit.
 			if sl.GetMergeOnSubmit() {
 				for _, dir := range sl.GetDefinition().GetIncludedPaths() {
-					mergePath := strings.TrimSuffix(dir, "/") + "/" + mergerules.ConfigName
-					if _, dup := plannedMergePaths[mergePath]; dup {
+					unifiedPath := strings.TrimSuffix(dir, "/") + "/" + gitslicecfg.UnifiedConfigPath
+					if _, dup := plannedMergePaths[unifiedPath]; dup {
 						continue
 					}
-					existingData, rErr := reader.ReadFile(ctx, rootTreeID, mergePath)
+					existingData, rErr := reader.ReadFile(ctx, rootTreeID, unifiedPath)
 					var nextData []byte
 					if errors.Is(rErr, storage.ErrNotFound) {
-						nextData = []byte("version: 1\nmerge_on_submit: true\n")
+						nextData = []byte("version: 1\nmerge:\n  merge_on_submit: true\n")
 					} else if rErr != nil {
-						accountFailed = fmt.Errorf("read %s: %w", mergePath, rErr)
+						accountFailed = fmt.Errorf("read %s: %w", unifiedPath, rErr)
 						break
 					} else {
-						parsed, pErr := mergerules.Parse(dir, existingData)
-						if pErr != nil || parsed.MergeOnSubmit != nil {
+						parsedCfg, present, pErr := mergerules.ParseConfig(dir, existingData)
+						if pErr != nil {
 							continue
 						}
-						nextData = injectMergeOnSubmitTrue(existingData)
+						if present && parsedCfg != nil && parsedCfg.MergeOnSubmit != nil {
+							continue
+						}
+						if present {
+							// Existing config.yaml already has a merge section without merge_on_submit; skip rewriting arbitrary YAML structure.
+							continue
+						}
+						nextData = appendUnifiedMergeOnSubmitTrue(existingData)
 					}
 					blobID, contentHash, bErr := storeDirectFileBlob(ctx, deps.Blobs, deps.Objects, nextData)
 					if bErr != nil {
-						accountFailed = fmt.Errorf("store merge.yaml blob for %s: %w", mergePath, bErr)
+						accountFailed = fmt.Errorf("store config.yaml blob for %s: %w", unifiedPath, bErr)
 						break
 					}
 					edits = append(edits, storage.DirectFileEdit{
 						Op:          "upsert",
-						Path:        mergePath,
+						Path:        unifiedPath,
 						BlobID:      blobID,
 						ContentHash: contentHash,
 						Size:        int64(len(nextData)),
 						Mode:        0o100644,
 					})
-					plannedMergePaths[mergePath] = struct{}{}
+					plannedMergePaths[unifiedPath] = struct{}{}
 					accountMergeFiles++
 				}
 				if accountFailed != nil {
@@ -376,24 +385,10 @@ func MigrateAllSliceManifests(ctx context.Context, deps SliceManifestMigrationDe
 	return summary, errors.Join(accountErrs...)
 }
 
-func injectMergeOnSubmitTrue(existing []byte) []byte {
+func appendUnifiedMergeOnSubmitTrue(existing []byte) []byte {
 	text := string(existing)
-	lines := strings.Split(text, "\n")
-	out := make([]string, 0, len(lines)+1)
-	inserted := false
-	for _, line := range lines {
-		out = append(out, line)
-		if !inserted && strings.HasPrefix(strings.TrimSpace(line), "version:") {
-			out = append(out, "merge_on_submit: true")
-			inserted = true
-		}
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
 	}
-	if !inserted {
-		out = append([]string{"merge_on_submit: true"}, out...)
-	}
-	joined := strings.Join(out, "\n")
-	if !strings.HasSuffix(joined, "\n") {
-		joined += "\n"
-	}
-	return []byte(joined)
+	return []byte(text + "merge:\n  merge_on_submit: true\n")
 }

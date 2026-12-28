@@ -35,6 +35,38 @@ func TestPostgresAndMySQLMigrationsParity(t *testing.T) {
 	}
 }
 
+func TestMigration0092BlameSnapshotsPathIndexValidForPostgresAndMySQL(t *testing.T) {
+	findMigration := func(list []sqlMigration, name string) sqlMigration {
+		t.Helper()
+		for _, m := range list {
+			if m.filename == name {
+				return m
+			}
+		}
+		t.Fatalf("migration %s not found", name)
+		return sqlMigration{}
+	}
+
+	pg := findMigration(loadMigrationsFor(defaultDialect), "0092_blame_snapshots_path_index.sql")
+	pgJoined := strings.Join(pg.statements, ";\n")
+	if !strings.Contains(pgJoined, "blame_snapshots_path_commit_idx") || !strings.Contains(pgJoined, "ON blame_snapshots (path, commit_id)") {
+		t.Fatalf("postgres 0092_blame_snapshots_path_index.sql unexpected:\n%s", pgJoined)
+	}
+
+	my := findMigration(loadMigrationsFor(mysqlDialect), "0092_blame_snapshots_path_index.sql")
+	if len(my.statements) != 1 {
+		t.Fatalf("mysql 0092_blame_snapshots_path_index.sql statements = %d, want 1", len(my.statements))
+	}
+	stmt := my.statements[0]
+	upperSQL := strings.ToUpper(stmt)
+	if strings.Contains(upperSQL, "IF NOT EXISTS") {
+		t.Fatalf("mysql 0092_blame_snapshots_path_index.sql uses unsupported IF NOT EXISTS: %s", stmt)
+	}
+	if !strings.Contains(stmt, "blame_snapshots_path_commit_idx") || !strings.Contains(stmt, "ON blame_snapshots (path, commit_id)") {
+		t.Fatalf("mysql 0092_blame_snapshots_path_index.sql unexpected:\n%s", stmt)
+	}
+}
+
 func TestMigration0082ScalingIndexesValidForPostgresAndMySQL(t *testing.T) {
 	findMigration := func(list []sqlMigration, name string) sqlMigration {
 		t.Helper()
@@ -592,5 +624,230 @@ func TestMigration0088DaemonCreatedIndexAppliedAndUpgrade(t *testing.T) {
 	}
 	if len(runs) != 1 || runs[0].Id != "run_pre88_pg" || runs[0].DurationMs != 1200 {
 		t.Fatalf("unexpected pre-0088 check_runs after upgrade: %+v", runs)
+	}
+}
+
+func TestMigration0089RunLogObjectKeyValidForPostgresAndMySQL(t *testing.T) {
+	findMigration := func(list []sqlMigration, name string) sqlMigration {
+		t.Helper()
+		for _, m := range list {
+			if m.filename == name {
+				return m
+			}
+		}
+		t.Fatalf("migration %s not found", name)
+		return sqlMigration{}
+	}
+
+	pg := findMigration(loadMigrationsFor(defaultDialect), "0089_run_log_object_key.sql")
+	pgJoined := strings.Join(pg.statements, ";\n")
+	for _, want := range []string{"check_runs", "automation_runs", "log_object_key", "log_archived_seq"} {
+		if !strings.Contains(pgJoined, want) {
+			t.Fatalf("postgres 0089 missing %q:\n%s", want, pgJoined)
+		}
+	}
+
+	my := findMigration(loadMigrationsFor(mysqlDialect), "0089_run_log_object_key.sql")
+	if len(my.statements) != 4 {
+		t.Fatalf("mysql 0089 statement count = %d, want 4", len(my.statements))
+	}
+	for i, stmt := range my.statements {
+		upper := strings.ToUpper(stmt)
+		if strings.Contains(upper, "IF NOT EXISTS") {
+			t.Fatalf("mysql 0089 statement %d uses unsupported IF NOT EXISTS: %s", i, stmt)
+		}
+	}
+	myJoined := strings.Join(my.statements, ";\n")
+	for _, want := range []string{"check_runs", "automation_runs", "log_object_key", "log_archived_seq"} {
+		if !strings.Contains(myJoined, want) {
+			t.Fatalf("mysql 0089 missing %q:\n%s", want, myJoined)
+		}
+	}
+}
+
+func TestMigration0091SQLStorageOffloadValidForPostgresAndMySQL(t *testing.T) {
+	findMigration := func(list []sqlMigration, name string) sqlMigration {
+		t.Helper()
+		for _, m := range list {
+			if m.filename == name {
+				return m
+			}
+		}
+		t.Fatalf("migration %s not found", name)
+		return sqlMigration{}
+	}
+
+	pg := findMigration(loadMigrationsFor(defaultDialect), "0091_sql_storage_offload.sql")
+	pgJoined := strings.Join(pg.statements, ";\n")
+	for _, want := range []string{"blame_snapshots", "object_key", "patchsets", "payload_object_key", "automation_runs", "spec_object_key", "data_object_key"} {
+		if !strings.Contains(pgJoined, want) {
+			t.Fatalf("postgres 0091 missing %q:\n%s", want, pgJoined)
+		}
+	}
+
+	my := findMigration(loadMigrationsFor(mysqlDialect), "0091_sql_storage_offload.sql")
+	if len(my.statements) != 4 {
+		t.Fatalf("mysql 0091 statement count = %d, want 4", len(my.statements))
+	}
+	for i, stmt := range my.statements {
+		if strings.Contains(strings.ToUpper(stmt), "IF NOT EXISTS") {
+			t.Fatalf("mysql 0091 statement %d uses unsupported IF NOT EXISTS: %s", i, stmt)
+		}
+	}
+	myJoined := strings.Join(my.statements, ";\n")
+	for _, want := range []string{"blame_snapshots", "object_key", "patchsets", "payload_object_key", "automation_runs", "spec_object_key", "data_object_key"} {
+		if !strings.Contains(myJoined, want) {
+			t.Fatalf("mysql 0091 missing %q:\n%s", want, myJoined)
+		}
+	}
+}
+
+func TestMigration0090LegacyBYOACleanupValidForPostgresAndMySQL(t *testing.T) {
+	findMigration := func(list []sqlMigration, name string) sqlMigration {
+		t.Helper()
+		for _, m := range list {
+			if m.filename == name {
+				return m
+			}
+		}
+		t.Fatalf("migration %s not found", name)
+		return sqlMigration{}
+	}
+
+	const filename = "0090_cleanup_legacy_byoa_conversations.sql"
+	pg := findMigration(loadMigrationsFor(defaultDialect), filename)
+	my := findMigration(loadMigrationsFor(mysqlDialect), filename)
+
+	pgJoined := strings.Join(pg.statements, ";\n")
+	for _, want := range []string{
+		"DROP TABLE IF EXISTS agent_conversation_events",
+		"DROP TABLE IF EXISTS agent_conversations",
+		"DROP INDEX IF EXISTS patchsets_conversation_idx",
+		"DROP COLUMN IF EXISTS authoring_conversation_id",
+		"DROP COLUMN IF EXISTS authoring_conversation_seq",
+		"DELETE FROM api_keys WHERE conversation_id <> ''",
+	} {
+		if !strings.Contains(pgJoined, want) {
+			t.Fatalf("postgres %s missing %q:\n%s", filename, want, pgJoined)
+		}
+	}
+
+	if len(my.statements) == 0 {
+		t.Fatalf("mysql %s has no statements", filename)
+	}
+	for i, stmt := range my.statements {
+		var sqlLines []string
+		for _, line := range strings.Split(stmt, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+				sqlLines = append(sqlLines, trimmed)
+			}
+		}
+		if len(sqlLines) == 0 {
+			t.Fatalf("mysql %s statement %d is comment-only: %q", filename, i, stmt)
+		}
+		upperSQL := strings.ToUpper(strings.Join(sqlLines, " "))
+		if strings.Contains(upperSQL, "DROP INDEX IF EXISTS") {
+			t.Fatalf("mysql %s uses unsupported DROP INDEX IF EXISTS: %s", filename, stmt)
+		}
+		if strings.Contains(upperSQL, "DROP COLUMN IF EXISTS") {
+			t.Fatalf("mysql %s uses unsupported DROP COLUMN IF EXISTS: %s", filename, stmt)
+		}
+	}
+	if !isMySQLDDLAlreadyExists(&mysql.MySQLError{Number: 1091}) {
+		t.Fatal("expected MySQL error 1091 (ER_CANT_DROP_FIELD_OR_KEY) to be treated as idempotent")
+	}
+}
+
+func TestMigration0090LegacyBYOACleanupApplied(t *testing.T) {
+	databaseURL := os.Getenv("GITSLICE_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("GITSLICE_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	schema := "gitslice_m90_" + sanitizeSchemaName(t.Name()) + "_" + time.Now().Format("150405000000")
+	createTestSchema(t, databaseURL, schema)
+	store, err := Open(ctx, databaseURLWithSearchPath(t, databaseURL, schema))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = store.Close()
+		dropTestSchema(t, databaseURL, schema)
+	})
+
+	if err := store.ensureMigrationTables(ctx); err != nil {
+		t.Fatalf("ensureMigrationTables: %v", err)
+	}
+	for _, m := range loadMigrationsFor(store.Dialect()) {
+		if m.filename >= "0090_cleanup_legacy_byoa_conversations.sql" {
+			break
+		}
+		if err := store.applyMigration(ctx, m); err != nil {
+			t.Fatalf("pre-0090 migration %s: %v", m.filename, err)
+		}
+	}
+
+	// Seed legacy BYOA tables, per-conversation child API key, normal API key,
+	// and legacy conversation_id references on changesets/patchsets.
+	for _, q := range []string{
+		`insert into subjects (id, kind, display_name) values ('sub_m90', 'user', 'M90 User')`,
+		`insert into agent_daemons (id, subject_id, account, name) values ('daemon_m90', 'sub_m90', 'm90user', 'runner')`,
+		`insert into agent_conversations (id, daemon_id, subject_id, slice_id) values ('cv_legacy_1', 'daemon_m90', 'sub_m90', 'slice_m90')`,
+		`insert into agent_conversation_events (id, conversation_id, seq, role, type, text) values ('ev_legacy_1', 'cv_legacy_1', 1, 'user', 'message', 'old prompt')`,
+		`insert into api_keys (id, subject_id, name, token_hash, conversation_id) values ('key_keep', 'sub_m90', 'personal', 'hash_keep', '')`,
+		`insert into api_keys (id, subject_id, name, token_hash, parent_key_id, conversation_id) values ('key_legacy_conv', 'sub_m90', 'conv child', 'hash_conv', 'key_keep', 'cv_legacy_1')`,
+	} {
+		if _, err := store.db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("seed pre-0090 data (%s): %v", q, err)
+		}
+	}
+
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate through 0090 failed: %v", err)
+	}
+
+	// Both legacy BYOA tables must be dropped.
+	for _, tbl := range []string{"agent_conversations", "agent_conversation_events"} {
+		var exists bool
+		if err := store.db.QueryRowContext(ctx, `
+			select exists(
+				select 1 from information_schema.tables
+				where table_schema = current_schema() and table_name = $1
+			)
+		`, tbl).Scan(&exists); err != nil {
+			t.Fatalf("check table %s: %v", tbl, err)
+		}
+		if exists {
+			t.Fatalf("expected legacy table %s to be dropped", tbl)
+		}
+	}
+
+	// Legacy authoring_conversation_* columns on patchsets must be dropped.
+	for _, col := range []string{"authoring_conversation_id", "authoring_conversation_seq"} {
+		var exists bool
+		if err := store.db.QueryRowContext(ctx, `
+			select exists(
+				select 1 from information_schema.columns
+				where table_schema = current_schema() and table_name = 'patchsets' and column_name = $1
+			)
+		`, col).Scan(&exists); err != nil {
+			t.Fatalf("check column patchsets.%s: %v", col, err)
+		}
+		if exists {
+			t.Fatalf("expected legacy column patchsets.%s to be dropped", col)
+		}
+	}
+
+	// Legacy per-conversation API key must be deleted, while normal API key remains.
+	var keepCount, convKeyCount int
+	if err := store.db.QueryRowContext(ctx, `select count(*) from api_keys where id = 'key_keep'`).Scan(&keepCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `select count(*) from api_keys where id = 'key_legacy_conv'`).Scan(&convKeyCount); err != nil {
+		t.Fatal(err)
+	}
+	if keepCount != 1 || convKeyCount != 0 {
+		t.Fatalf("api_keys cleanup mismatch: keep=%d legacy_conv=%d", keepCount, convKeyCount)
 	}
 }

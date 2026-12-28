@@ -22,6 +22,9 @@ service AutomationService {
   rpc ListAutomationRuns(ListAutomationRunsRequest) returns (ListAutomationRunsResponse);
   rpc GetAutomationRun(GetAutomationRunRequest) returns (AutomationRun);
   rpc ListAutomationRunLogs(ListAutomationRunLogsRequest) returns (ListAutomationRunLogsResponse);
+  // ListAutomationRunArtifacts returns downloadable CI artifacts produced by an
+  // automation run (or its parent pipeline run).
+  rpc ListAutomationRunArtifacts(ListAutomationRunArtifactsRequest) returns (ListAutomationRunArtifactsResponse);
   // RunAutomation starts an automation that listens for "manual", at the head
   // of a ref, optionally about a changeset.
   rpc RunAutomation(RunAutomationRequest) returns (AutomationRun);
@@ -32,6 +35,16 @@ service AutomationService {
   // (/<account>/<folder>/<name>[@<tag>|@sha256:...]) and returns its inputs,
   // secret slots, network requirements, commit, and available immutable tags.
   rpc InspectAutomationTemplate(InspectAutomationTemplateRequest) returns (InspectAutomationTemplateResponse);
+  // ApproveAutomationSliceBinding records an explicit account-admin grant
+  // authorizing a cross-folder slice-bound workflow at the target slice's
+  // current definition version and normalized checkout scope hash.
+  rpc ApproveAutomationSliceBinding(ApproveAutomationSliceBindingRequest) returns (AutomationSliceBindingGrant);
+  // RevokeAutomationSliceBinding revokes one or more active slice binding
+  // grants for an automation (account admins only).
+  rpc RevokeAutomationSliceBinding(RevokeAutomationSliceBindingRequest) returns (RevokeAutomationSliceBindingResponse);
+  // ListAutomationSliceBindings lists slice binding execution grants for an
+  // account (optionally filtered by automation_id or target_slice).
+  rpc ListAutomationSliceBindings(ListAutomationSliceBindingsRequest) returns (ListAutomationSliceBindingsResponse);
 }
 
 // AutomationRunService is what a running automation calls. It is not called
@@ -103,7 +116,40 @@ message AutomationBashAction {
   map<string, string> env = 8;
 }
 
-// AutomationDefinition is an automation as its automations.yaml defines it.
+// AutomationEventFilter mirrors the event filter criteria on a definition.
+message AutomationEventFilter {
+  repeated string labels = 1;
+  repeated string slices = 2;
+  repeated string actor_roles = 3;
+}
+
+// AutomationScheduleInfo reports cron schedule metadata and live scheduler timing.
+message AutomationScheduleInfo {
+  string cron = 1;
+  string timezone = 2;
+  string next_fire_at = 3;
+  string last_fired_at = 4;
+}
+
+// AutomationRunSummary is a lightweight summary of the latest top-level run
+// (parent_run_id = '') returned in catalog listings without blob hydration.
+message AutomationRunSummary {
+  string id = 1;
+  string status = 2;
+  string event_kind = 3;
+  string action = 4;
+  string changeset_id = 5;
+  string commit_id = 6;
+  string triggered_by = 7;
+  string triggered_by_kind = 8;
+  string error = 9;
+  string created_at = 10;
+  string started_at = 11;
+  string finished_at = 12;
+  bool is_preview = 13;
+}
+
+// AutomationDefinition is an automation as its config/workflow defines it.
 message AutomationDefinition {
   // "<folder>/<name>", the folder relative to the account root.
   string id = 1;
@@ -121,7 +167,7 @@ message AutomationDefinition {
   string concurrency = 11;
   int64 timeout_ms = 12;
   int32 retry = 13;
-  // "http", "worker", "check", or "bash".
+  // "http", "worker", "bash", "uses", "steps", or "agent".
   string action = 14;
   // The URL as written (secrets stay as ${{ secrets.NAME }}), or the script.
   string http_url = 15;
@@ -139,6 +185,57 @@ message AutomationDefinition {
   repeated AutomationStepDefinition steps = 24;
   // Explicit template secret slot -> caller secret name mapping (when remapped).
   map<string, string> secret_bindings = 25;
+  // Set when action == "agent": local BYOA agent execution on an opted-in runner.
+  AutomationAgentAction agent = 26;
+  // Authoring origin: "checks", "automations", or "workflow_file".
+  string source_origin = 27;
+  // Canonical config path defining this workflow/automation.
+  string config_file = 28;
+  // Optional human-friendly presentation name.
+  string display_name = 29;
+  // Optional target slice handle ("account/slice") declared by this workflow.
+  string target_slice = 30;
+  // Resolved target slice ID when target_slice resolves in the account.
+  string target_slice_id = 31;
+  // Binding resolution status: "", "resolved", "unresolved", or "invalid".
+  string binding_status = 32;
+  // Canonical ancestor folder when inherited into a child folder view.
+  string inherited_from = 33;
+  // Presence-aware enabled flag so older servers do not look disabled.
+  optional bool enabled = 34;
+  // True when matching changeset checks gate submit.
+  bool required = 35;
+  // Normalized self-hosted runner targets across action/steps.
+  repeated string runs_on = 36;
+  // Event filter criteria (labels, slices, actor_roles).
+  AutomationEventFilter filter = 37;
+  // Cron schedule configuration and live next/last fire timestamps.
+  AutomationScheduleInfo schedule = 38;
+  // Lightweight summary of the latest top-level run (no spec/data blob hydration).
+  AutomationRunSummary last_run = 39;
+  // True when the definition declares manual inputs (useful in catalog summaries).
+  bool has_inputs = 40;
+  // Commit ID the projected definition was read from.
+  string definition_commit = 41;
+}
+
+// AutomationAgentAction defines a local coding/business agent executed by an
+// opted-in self-hosted runner (gs runner start --agent-harness ...).
+message AutomationAgentAction {
+  repeated string runs_on = 1;
+  // "auto" (default), "claude", "codex", "opencode", "agy", or "custom".
+  string harness = 2;
+  string model = 3;
+  string slice = 4;
+  // Ephemeral token max role: "reader", "contributor" (default), or "writer".
+  string role = 5;
+  repeated string write_paths = 6;
+  int32 max_changesets = 7;
+  int32 max_turns = 8;
+  string prompt = 9;
+  string prompt_file = 10;
+  bool allow_untrusted_trigger = 11;
+  map<string, string> env = 12;
 }
 
 // AutomationUsesAction invokes a reusable (on: [call]) automation template.
@@ -163,10 +260,33 @@ message AutomationStepDefinition {
   int64 timeout_ms = 10;
 }
 
+// AutomationPipelineStep describes the declared definition and live/terminal
+// execution state of one step in an action.steps pipeline run, including
+// skipped steps that never create child runs.
+message AutomationPipelineStep {
+  // 1-based step index matching AutomationRun.step_index on child runs.
+  int32 index = 1;
+  // Declared step ID within the pipeline.
+  string id = 2;
+  // Declared step display name (falls back to id if omitted).
+  string name = 3;
+  // Declared condition: "success", "failure", or "always".
+  string condition = 4;
+  // Execution status: "pending", "running", "succeeded", "failed", "skipped", or "canceled".
+  string status = 5;
+  // Linked child AutomationRun.id when a child run was created for this step.
+  string child_run_id = 6;
+  // Reason when status is "skipped".
+  string skip_reason = 7;
+  // Declared step action kind ("uses", "bash", "worker", "http", "agent", etc.).
+  string action = 8;
+}
+
 message AutomationFileProblem {
   string folder = 1;
   string file = 2;
   string message = 3;
+  string name = 4;
 }
 
 message AutomationRun {
@@ -210,13 +330,65 @@ message AutomationRun {
   string step_id = 30;
   // Named outputs emitted by this run (gs.setOutput / gs-auto set-output).
   map<string, string> outputs = 31;
+  // Diagnostic explanation when status is "queued" (for example why no online
+  // runner can claim a runs_on job, or waiting on concurrency).
+  string queue_reason = 32;
+  RunMetrics metrics = 33;
+  // Historical canonical config file path that defined this automation.
+  string config_file = 34;
+  // Claiming self-hosted runner daemon ID, when claimed by a runner daemon.
+  string runner_daemon_id = 35;
+  // Source run ID when created via RerunAutomationRun.
+  string rerun_of = 36;
+  // True when executed from an unlanded changeset definition (--from-changeset).
+  bool is_preview = 37;
+  // Changeset and patchset supplying the unlanded preview definition.
+  string preview_changeset_id = 38;
+  string preview_patchset_id = 39;
+  // Declared pipeline steps and their live/terminal statuses (including skipped
+  // steps that never create child runs), populated for action=="steps" runs.
+  repeated AutomationPipelineStep pipeline_steps = 40;
+  // Immutable target-slice binding provenance captured when a slice-bound
+  // workflow run is created.
+  string target_slice_id = 41;
+  string target_slice_handle = 42;
+  int64 target_slice_version = 43;
+  repeated string checkout_prefixes = 44;
+  string checkout_scope_hash = 45;
+  string pinned_commit_id = 46;
 }
 
 message ListAutomationsRequest {
   // A canonical folder, such as /acme/services/billing.
   string path = 1;
-  // Default refs/global/main.
+  // Default refs/global/main (resolved to account's authoritative target ref).
   string ref = 2;
+  // Explicit discovery scope: "account_catalog", "slice_related",
+  // "folder_defined", "folder_effective_checks", or "legacy_upward" (default
+  // when only path is provided).
+  string scope = 3;
+  // Account slug (required for account_catalog; inferred from path or slice otherwise).
+  string account = 4;
+  // Target slice handle ("account/slice") or slice ID (used by slice_related or filtering).
+  string slice = 5;
+  // Restrict results to folders at or under this canonical folder prefix.
+  string folder_prefix = 6;
+  // Filter by trigger event kind via automation_definition_triggers (e.g. "manual", "schedule", "push").
+  string trigger = 7;
+  // Filter to definitions with (or without) a cron schedule.
+  optional bool has_schedule = 8;
+  // Filter to definitions supporting (or not supporting) manual invocation.
+  optional bool has_manual = 9;
+  // Filter to definitions producing (or not producing) CI checks.
+  optional bool is_check = 10;
+  // Case-insensitive substring search across id, display_name, description, and folder.
+  string query = 11;
+  // Include disabled definitions (enabled: false) in results.
+  bool include_disabled = 12;
+  // Maximum number of definitions to return per page (default 50, max 200).
+  int32 page_size = 13;
+  // Opaque pagination cursor returned by a previous ListAutomationsResponse.
+  string cursor = 14;
 }
 
 message GetFolderPolicyRequest {
@@ -237,14 +409,16 @@ message FolderCheckDefinition {
   // "<dir>/<name>" relative to the account root (or "<name>" at account root).
   string id = 1;
   string name = 2;
-  // Canonical folder that holds its .gitslice/checks.yaml (e.g. /acme or /acme/web).
+  // Canonical folder that holds its defining .gitslice config (e.g. /acme or /acme/web).
   string folder = 3;
-  // Canonical path to the defining checks.yaml file.
+  // Canonical path to the defining config file.
   string config_path = 4;
   string run = 5;
   repeated string paths = 6;
   string started_by = 7;
   bool required = 8;
+  // Canonical ancestor folder when inherited into a child folder (empty when defined locally).
+  string inherited_from = 9;
 }
 
 message FolderSecretEntry {
@@ -282,6 +456,11 @@ message FolderPolicyResponse {
   repeated string ci_daemon_ids = 11;
   repeated string ci_daemon_names = 12;
   repeated FolderPolicyProblem problems = 13;
+  // True when the caller is authorized to view secret names applying at this folder.
+  // When false, secrets is empty because details are restricted.
+  bool can_view_secrets = 14;
+  // Resolved target ref that policy definitions were read from.
+  string ref = 15;
 }
 
 message ListAutomationsResponse {
@@ -289,6 +468,16 @@ message ListAutomationsResponse {
   repeated AutomationFileProblem problems = 2;
   // The commit the definitions were read from.
   string commit_id = 3;
+  // Opaque cursor for fetching the next page, empty when no more pages exist.
+  string next_cursor = 4;
+  // Resolved authoritative ref used to read/project definitions.
+  string source_ref = 5;
+  // Last commit processed by the catalog projector checkpoint (when backed by catalog).
+  string projection_commit_id = 6;
+  // Projection freshness state: "fresh", "stale", "backfilling", "unavailable", or "direct".
+  string projection_status = 7;
+  // RFC 3339 timestamp of the last projector checkpoint update.
+  string projection_updated_at = 8;
 }
 
 message ListAutomationRunsRequest {
@@ -299,10 +488,20 @@ message ListAutomationRunsRequest {
   int32 limit = 4;
   // Optional: list child step runs belonging to a pipeline run (ordered by step_index).
   string parent_run_id = 5;
+  // Optional canonical folder filter (e.g. /acme/ops).
+  string folder = 6;
+  // Optional trigger event kind filter (e.g. "manual", "schedule", "push").
+  string event_kind = 7;
+  // Optional run status filter (e.g. "queued", "running", "succeeded", "failed").
+  string status = 8;
+  // Opaque pagination cursor returned by a previous ListAutomationRunsResponse.
+  string cursor = 9;
 }
 
 message ListAutomationRunsResponse {
   repeated AutomationRun runs = 1;
+  // Opaque cursor for fetching the next page, empty when no more pages exist.
+  string next_cursor = 2;
 }
 
 message GetAutomationRunRequest {
@@ -407,6 +606,8 @@ message FinishAutomationRunRequest {
   bool finish = 5;
   // This call was onCallback, not onEvent.
   bool callback = 6;
+  // Optional execution timing and cache telemetry reported by the runner.
+  RunMetrics metrics = 7;
 }
 
 message AutomationRunLogLine {
@@ -520,4 +721,77 @@ message AutomationDiffChangesetRequest {
   // Optional base patchset id or number to diff from; empty diffs against the
   // run patchset's base commit/tree.
   string from_patchset = 3;
+}
+
+message AutomationArtifact {
+  string name = 1;
+  int64 size_bytes = 2;
+  string sha256 = 3;
+  string content_type = 4;
+  string created_at = 5;
+  string expires_at = 6;
+  string download_url = 7;
+}
+
+message ListAutomationRunArtifactsRequest {
+  string run_id = 1;
+}
+
+message ListAutomationRunArtifactsResponse {
+  repeated AutomationArtifact artifacts = 1;
+}
+
+// AutomationSliceBindingGrant represents an explicit account-admin execution
+// grant authorizing a slice-bound workflow at a pinned slice definition
+// version and normalized checkout scope hash.
+message AutomationSliceBindingGrant {
+  string account = 1;
+  string automation_id = 2;
+  string defining_folder = 3;
+  string target_slice_id = 4;
+  string target_slice_handle = 5;
+  int64 target_slice_version = 6;
+  string checkout_scope_hash = 7;
+  repeated string checkout_prefixes = 8;
+  string approved_by = 9;
+  string approved_at = 10;
+  string revoked_at = 11;
+  bool active = 12;
+}
+
+message ApproveAutomationSliceBindingRequest {
+  string account = 1;
+  string automation_id = 2;
+  // Optional target slice handle ("account/slice") or slice ID; when omitted,
+  // resolved from the workflow's declared slice: at ref head.
+  string target_slice = 3;
+  // Optional ref to resolve the workflow definition from (defaults to the
+  // account's authoritative target ref).
+  string ref = 4;
+}
+
+message RevokeAutomationSliceBindingRequest {
+  string account = 1;
+  string automation_id = 2;
+  // Optional target slice handle ("account/slice") or slice ID.
+  string target_slice = 3;
+  // Optional slice definition version filter (0 matches all versions).
+  int64 target_slice_version = 4;
+  // Optional checkout scope hash filter (empty matches all scopes).
+  string checkout_scope_hash = 5;
+}
+
+message RevokeAutomationSliceBindingResponse {
+  int32 revoked_count = 1;
+}
+
+message ListAutomationSliceBindingsRequest {
+  string account = 1;
+  string automation_id = 2;
+  string target_slice = 3;
+  bool include_revoked = 4;
+}
+
+message ListAutomationSliceBindingsResponse {
+  repeated AutomationSliceBindingGrant grants = 1;
 }

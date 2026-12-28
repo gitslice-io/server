@@ -11,6 +11,9 @@ import (
 type memEvent struct {
 	event     storage.Event
 	completed time.Time
+	failedAt  time.Time
+	attempts  int
+	lastError string
 	leaseTill time.Time
 }
 
@@ -21,6 +24,24 @@ func (s *EventStore) AppendEvent(ctx context.Context, event storage.Event) (*sto
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
 	return s.b.appendEventLocked(event)
+}
+
+func (s *EventStore) appendEventIdempotent(ctx context.Context, event storage.Event) (*storage.Event, bool, error) {
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if event.ID != "" {
+		for _, existing := range s.b.events {
+			if existing.event.ID == event.ID {
+				out := existing.event
+				return &out, false, nil
+			}
+		}
+	}
+	appended, err := s.b.appendEventLocked(event)
+	if err != nil {
+		return nil, false, err
+	}
+	return appended, true, nil
 }
 
 // appendEventLocked records an event while the publisher holds the backend
@@ -52,7 +73,7 @@ func (s *EventStore) ClaimEvents(ctx context.Context, limit int, lease time.Dura
 		if len(out) >= limit {
 			break
 		}
-		if !entry.completed.IsZero() || now.Before(entry.leaseTill) {
+		if !entry.completed.IsZero() || !entry.failedAt.IsZero() || now.Before(entry.leaseTill) {
 			continue
 		}
 		entry.leaseTill = now.Add(lease)
@@ -79,12 +100,38 @@ func (s *EventStore) CompleteEvent(ctx context.Context, eventID string) error {
 	return storage.ErrNotFound
 }
 
+func (s *EventStore) FailEvent(ctx context.Context, eventID, errMsg string, maxAttempts int) error {
+	if maxAttempts <= 0 {
+		maxAttempts = 10
+	}
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	for _, entry := range s.b.events {
+		if entry.event.ID != eventID {
+			continue
+		}
+		if !entry.completed.IsZero() || !entry.failedAt.IsZero() {
+			return nil
+		}
+		entry.attempts++
+		entry.lastError = errMsg
+		if entry.attempts >= maxAttempts {
+			entry.failedAt = time.Now().UTC()
+			entry.leaseTill = time.Time{}
+		}
+		return nil
+	}
+	return storage.ErrNotFound
+}
+
 func (s *EventStore) PruneEvents(ctx context.Context, before time.Time) error {
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
 	kept := s.b.events[:0]
 	for _, entry := range s.b.events {
-		if entry.completed.IsZero() || entry.completed.After(before) {
+		completedOld := !entry.completed.IsZero() && !entry.completed.After(before)
+		failedOld := !entry.failedAt.IsZero() && !entry.failedAt.After(before)
+		if !completedOld && !failedOld {
 			kept = append(kept, entry)
 		}
 	}

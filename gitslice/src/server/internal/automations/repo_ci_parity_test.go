@@ -12,8 +12,70 @@ import (
 	"strings"
 	"testing"
 
+	"gitslice.io/gitslice/contracts/automationspec"
 	"gopkg.in/yaml.v3"
 )
+
+type osRepoTreeReader struct {
+	dir string
+}
+
+func (r osRepoTreeReader) resolve(treePath string) string {
+	rel := strings.TrimPrefix(treePath, "/gitslice")
+	rel = strings.TrimPrefix(rel, "/")
+	return filepath.Join(r.dir, filepath.FromSlash(rel))
+}
+
+func (r osRepoTreeReader) ReadFile(_ context.Context, _, treePath string) ([]byte, error) {
+	return os.ReadFile(r.resolve(treePath))
+}
+
+func (r osRepoTreeReader) ListDir(_ context.Context, _, treeDir string) ([]string, error) {
+	entries, err := os.ReadDir(r.resolve(treeDir))
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(treeDir, "/")
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		out = append(out, base+"/"+e.Name())
+	}
+	return out, nil
+}
+
+func loadRepoAutomationsFile(t *testing.T, dir string) (*File, string) {
+	t.Helper()
+	loaded, err := automationspec.LoadFolder(context.Background(), osRepoTreeReader{dir: dir}, "fs", "gitslice", "/gitslice", os.ErrNotExist)
+	if err != nil {
+		t.Fatalf("load %s: %v", dir, err)
+	}
+	if loaded.Found {
+		if len(loaded.Problems) > 0 {
+			t.Fatalf("parse %s: %+v", dir, loaded.Problems)
+		}
+		if loaded.File != nil && len(loaded.File.Automations) > 0 {
+			src := filepath.Join(dir, ".gitslice", "config.yaml")
+			if loaded.SourceFile != "" {
+				src = osRepoTreeReader{dir: dir}.resolve(loaded.SourceFile)
+			}
+			return loaded.File, src
+		}
+	}
+	unifiedPath := filepath.Join(dir, ".gitslice", "config.yaml")
+	legacyPath := filepath.Join(dir, ".gitslice", "automations.yaml")
+	raw, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("read %s (or %s): %v", unifiedPath, legacyPath, err)
+	}
+	f, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse %s: %v", legacyPath, err)
+	}
+	return f, legacyPath
+}
 
 type ghWorkflow struct {
 	On struct {
@@ -135,15 +197,8 @@ func TestRepositoryCIAndGitHubActionsParity(t *testing.T) {
 	}
 	wf := loadRepoGitHubCIWorkflow(t, root)
 
-	// 1. Parse root .gitslice/automations.yaml.
-	rootAutoRaw, err := os.ReadFile(filepath.Join(root, ".gitslice", "automations.yaml"))
-	if err != nil {
-		t.Fatalf("read .gitslice/automations.yaml: %v", err)
-	}
-	rootAuto, err := Parse(rootAutoRaw)
-	if err != nil {
-		t.Fatalf("parse .gitslice/automations.yaml: %v", err)
-	}
+	// 1. Parse root .gitslice/config.yaml (with legacy .gitslice/automations.yaml fallback).
+	rootAuto, _ := loadRepoAutomationsFile(t, root)
 
 	// Verify every expected Go CI automation exists, is required, and uses daemon container bash.
 	for _, checkName := range []string{"gofmt", "vet", "test", "build", "proto", "e2e-postgres", "e2e-cli", "e2e-rpc", "e2e-mysql", "e2e-tidb"} {
@@ -159,14 +214,14 @@ func TestRepositoryCIAndGitHubActionsParity(t *testing.T) {
 		}
 	}
 
-	// 2. Go module parity across repo go.mod files, ci/Dockerfile, .gitslice/automations.yaml, and ci.yml.
+	// 2. Go module parity across repo go.mod files, .gitslice/Dockerfile, .gitslice/automations.yaml, and ci.yml.
 	goMods := discoverRepoGoModules(t, root)
 	if len(goMods) == 0 {
 		t.Fatal("discovered no go.mod files")
 	}
-	dockerfileBytes, err := os.ReadFile(filepath.Join(root, "ci", "Dockerfile"))
+	dockerfileBytes, err := os.ReadFile(filepath.Join(root, ".gitslice", "Dockerfile"))
 	if err != nil {
-		t.Fatalf("read ci/Dockerfile: %v", err)
+		t.Fatalf("read .gitslice/Dockerfile: %v", err)
 	}
 	dockerfile := string(dockerfileBytes)
 
@@ -294,19 +349,8 @@ func TestRepositoryCIAndGitHubActionsParity(t *testing.T) {
 	}
 	sort.Strings(folderSuites)
 	for _, dir := range folderSuites {
-		autoPath := filepath.Join(root, dir, ".gitslice", "automations.yaml")
+		autoFile, autoPath := loadRepoAutomationsFile(t, filepath.Join(root, dir))
 		dfPath := filepath.Join(root, dir, "ci", "Dockerfile")
-
-		autoBytes, err := os.ReadFile(autoPath)
-		if err != nil {
-			t.Errorf("missing Gitslice CI automation for %s (%s): %v", dir, autoPath, err)
-			continue
-		}
-		autoFile, err := Parse(autoBytes)
-		if err != nil {
-			t.Errorf("parse %s: %v", autoPath, err)
-			continue
-		}
 		requiredCount := 0
 		for name, a := range autoFile.Automations {
 			if !a.Required {
@@ -384,14 +428,7 @@ func TestRepositoryGitHubCIMergeGateParity(t *testing.T) {
 	}
 	sort.Strings(wantCheckNames)
 
-	autoRaw, err := os.ReadFile(filepath.Join(root, ".gitslice", "automations.yaml"))
-	if err != nil {
-		t.Fatalf("read .gitslice/automations.yaml: %v", err)
-	}
-	autoFile, err := Parse(autoRaw)
-	if err != nil {
-		t.Fatalf("parse .gitslice/automations.yaml: %v", err)
-	}
+	autoFile, _ := loadRepoAutomationsFile(t, root)
 	ghCI, ok := autoFile.Automations["github-ci"]
 	if !ok {
 		t.Fatal(".gitslice/automations.yaml missing required 'github-ci' merge-gate automation")
@@ -405,8 +442,8 @@ func TestRepositoryGitHubCIMergeGateParity(t *testing.T) {
 	if !slices.Contains(ghCI.Checks, "github-ci") {
 		t.Errorf("github-ci checks = %v, must declare [github-ci] so it blocks gs submit", ghCI.Checks)
 	}
-	if ghCI.Action.Kind != ActionUses || ghCI.Action.Uses == nil || ghCI.Action.Uses.Ref != "/gitslice/automations/github-actions-ci" {
-		t.Fatalf("github-ci action = %+v, want uses /gitslice/automations/github-actions-ci", ghCI.Action)
+	if ghCI.Action.Kind != ActionUses || ghCI.Action.Uses == nil || ghCI.Action.Uses.Ref != "//gitslice/automations/github-actions-ci" {
+		t.Fatalf("github-ci action = %+v, want uses //gitslice/automations/github-actions-ci", ghCI.Action)
 	}
 	if got := ghCI.Action.Uses.With["check_name"]; got != "github-ci" {
 		t.Errorf("github-ci with.check_name = %q, want \"github-ci\"", got)
@@ -486,14 +523,7 @@ func TestRepositoryRunnerCrossOSMergeGateParity(t *testing.T) {
 	}
 	sort.Strings(wantCheckNames)
 
-	autoRaw, err := os.ReadFile(filepath.Join(root, ".gitslice", "automations.yaml"))
-	if err != nil {
-		t.Fatalf("read .gitslice/automations.yaml: %v", err)
-	}
-	autoFile, err := Parse(autoRaw)
-	if err != nil {
-		t.Fatalf("parse .gitslice/automations.yaml: %v", err)
-	}
+	autoFile, _ := loadRepoAutomationsFile(t, root)
 	gate, ok := autoFile.Automations["runner-cross-os"]
 	if !ok {
 		t.Fatal(".gitslice/automations.yaml missing required 'runner-cross-os' merge-gate automation")
@@ -507,8 +537,8 @@ func TestRepositoryRunnerCrossOSMergeGateParity(t *testing.T) {
 	if !slices.Contains(gate.Checks, "runner-cross-os") {
 		t.Errorf("runner-cross-os checks = %v, must declare [runner-cross-os]", gate.Checks)
 	}
-	if gate.Action.Kind != ActionUses || gate.Action.Uses == nil || gate.Action.Uses.Ref != "/gitslice/automations/github-actions-ci" {
-		t.Fatalf("runner-cross-os action = %+v, want uses /gitslice/automations/github-actions-ci", gate.Action)
+	if gate.Action.Kind != ActionUses || gate.Action.Uses == nil || gate.Action.Uses.Ref != "//gitslice/automations/github-actions-ci" {
+		t.Fatalf("runner-cross-os action = %+v, want uses //gitslice/automations/github-actions-ci", gate.Action)
 	}
 	if got := gate.Action.Uses.With["check_name"]; got != "runner-cross-os" {
 		t.Errorf("runner-cross-os with.check_name = %q, want \"runner-cross-os\"", got)
@@ -571,14 +601,7 @@ func TestGitHubCIPathFilterSyncedWithGitsliceChecks(t *testing.T) {
 		t.Fatalf("parse --dump-rules JSON: %v\n%s", err, dumpOut)
 	}
 
-	rootAutoRaw, err := os.ReadFile(filepath.Join(root, ".gitslice", "automations.yaml"))
-	if err != nil {
-		t.Fatalf("read .gitslice/automations.yaml: %v", err)
-	}
-	rootAuto, err := Parse(rootAutoRaw)
-	if err != nil {
-		t.Fatalf("parse .gitslice/automations.yaml: %v", err)
-	}
+	rootAuto, _ := loadRepoAutomationsFile(t, root)
 
 	checkGroups := map[string][]string{
 		"go":       {"gofmt", "vet", "test", "build"},

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gitslice.io/gitslice/server/storage"
 )
@@ -566,4 +569,683 @@ func TestPutOmitsAcceptEncodingFromSigV4SignedHeaders(t *testing.T) {
 	if gotAcceptEnc == "identity" {
 		t.Fatalf("Accept-Encoding should be stripped before signing, got %q", gotAcceptEnc)
 	}
+}
+
+func TestListObjectsPaginationAndPrefixStripping(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 2, 11, 30, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 3, 12, 45, 0, 0, time.UTC)
+
+	var gotPrefixes []string
+	var gotTokens []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("list-type") != "2" {
+			t.Errorf("expected list-type=2, got %q", q.Get("list-type"))
+		}
+		gotPrefixes = append(gotPrefixes, q.Get("prefix"))
+		tok := q.Get("continuation-token")
+		gotTokens = append(gotTokens, tok)
+		w.Header().Set("Content-Type", "application/xml")
+		if tok == "" {
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>b</Name>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>page-2</NextContinuationToken>
+  <Contents>
+    <Key>env/blobs/chunks/aa</Key>
+    <Size>123</Size>
+    <LastModified>%s</LastModified>
+  </Contents>
+  <Contents>
+    <Key>env/blobs/chunks/bb</Key>
+    <Size>456</Size>
+    <LastModified>%s</LastModified>
+  </Contents>
+</ListBucketResult>`, t1.Format(time.RFC3339), t2.Format(time.RFC3339))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>b</Name>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>env/blobs/chunks/cc</Key>
+    <Size>789</Size>
+    <LastModified>%s</LastModified>
+  </Contents>
+</ListBucketResult>`, t3.Format(time.RFC3339))
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "/env/",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	objs, err := store.ListObjects(context.Background(), "blobs/chunks/")
+	if err != nil {
+		t.Fatalf("ListObjects() error = %v", err)
+	}
+	if len(gotPrefixes) != 2 || gotPrefixes[0] != "env/blobs/chunks/" || gotPrefixes[1] != "env/blobs/chunks/" {
+		t.Fatalf("prefixes = %v, want [env/blobs/chunks/ env/blobs/chunks/]", gotPrefixes)
+	}
+	if len(gotTokens) != 2 || gotTokens[0] != "" || gotTokens[1] != "page-2" {
+		t.Fatalf("continuation tokens = %v, want [\"\" \"page-2\"]", gotTokens)
+	}
+	want := []storage.ObjectInfo{
+		{Key: "blobs/chunks/aa", Size: 123, LastModified: t1},
+		{Key: "blobs/chunks/bb", Size: 456, LastModified: t2},
+		{Key: "blobs/chunks/cc", Size: 789, LastModified: t3},
+	}
+	if len(objs) != len(want) {
+		t.Fatalf("ListObjects() len = %d, want %d: %+v", len(objs), len(want), objs)
+	}
+	for i := range want {
+		if objs[i].Key != want[i].Key || objs[i].Size != want[i].Size || !objs[i].LastModified.Equal(want[i].LastModified) {
+			t.Fatalf("objs[%d] = %+v, want %+v", i, objs[i], want[i])
+		}
+	}
+
+	if _, err := store.ListObjects(context.Background(), "../escape"); err == nil {
+		t.Fatal("expected error for parent-traversal prefix")
+	}
+}
+
+func TestDeleteBatchChunkingAndErrorHandling(t *testing.T) {
+	type deleteReq struct {
+		Quiet   bool `xml:"Quiet"`
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+
+	var mu sync.Mutex
+	var batchSizes []int
+	var firstKeys []string
+	returnNoSuchKey := true
+	returnAccessDenied := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req deleteReq
+		if err := xml.Unmarshal(body, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		batchSizes = append(batchSizes, len(req.Objects))
+		if len(req.Objects) > 0 {
+			firstKeys = append(firstKeys, req.Objects[0].Key)
+		}
+		noSuch := returnNoSuchKey
+		denied := returnAccessDenied
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/xml")
+		if denied {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult>
+  <Error><Key>env/k/0</Key><Code>AccessDenied</Code><Message>denied</Message></Error>
+</DeleteResult>`))
+			return
+		}
+		if noSuch {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult>
+  <Error><Key>env/k/0</Key><Code>NoSuchKey</Code><Message>missing</Message></Error>
+</DeleteResult>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult></DeleteResult>`))
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "env",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Empty batch makes 0 HTTP requests.
+	if err := store.DeleteBatch(context.Background(), nil); err != nil {
+		t.Fatalf("DeleteBatch(nil) error = %v", err)
+	}
+	if len(batchSizes) != 0 {
+		t.Fatalf("expected 0 requests for empty batch, got %d", len(batchSizes))
+	}
+
+	// 2,500 unique keys + 5 duplicates -> 3 chunks (1000, 1000, 500), NoSuchKey ignored.
+	keys := make([]string, 0, 2505)
+	for i := 0; i < 2500; i++ {
+		keys = append(keys, fmt.Sprintf("k/%d", i))
+	}
+	keys = append(keys, "k/0", "k/1", "k/2", "k/3", "k/4")
+
+	if err := store.DeleteBatch(context.Background(), keys); err != nil {
+		t.Fatalf("DeleteBatch(2505) error = %v", err)
+	}
+	if len(batchSizes) != 3 || batchSizes[0] != 1000 || batchSizes[1] != 1000 || batchSizes[2] != 500 {
+		t.Fatalf("batchSizes = %v, want [1000 1000 500]", batchSizes)
+	}
+	if firstKeys[0] != "env/k/0" || firstKeys[1] != "env/k/1000" || firstKeys[2] != "env/k/2000" {
+		t.Fatalf("firstKeys = %v", firstKeys)
+	}
+
+	// Non-NoSuchKey per-key error fails the call.
+	mu.Lock()
+	returnNoSuchKey = false
+	returnAccessDenied = true
+	mu.Unlock()
+	if err := store.DeleteBatch(context.Background(), []string{"k/0"}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("expected AccessDenied error, got %v", err)
+	}
+}
+
+func TestPutIfAbsentSendsIfNoneMatchAndIgnores412(t *testing.T) {
+	var mu sync.Mutex
+	objects := map[string][]byte{}
+	var ifNoneMatchHeaders []string
+	var abortCount int
+	failWith500 := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := r.URL.Query()
+		mu.Lock()
+		defer mu.Unlock()
+
+		if failWith500 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>boom</Message></Error>`))
+			return
+		}
+
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPut && q.Has("uploadId"):
+			partNum := q.Get("partNumber")
+			w.Header().Set("ETag", fmt.Sprintf(`"etag-%s"`, partNum))
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && q.Has("uploadId"):
+			inm := r.Header.Get("If-None-Match")
+			ifNoneMatchHeaders = append(ifNoneMatchHeaders, inm)
+			if inm == "*" {
+				if _, exists := objects[r.URL.Path]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>`))
+					return
+				}
+			}
+			objects[r.URL.Path] = []byte("multipart-done")
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>`))
+		case r.Method == http.MethodDelete && q.Has("uploadId"):
+			abortCount++
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut:
+			inm := r.Header.Get("If-None-Match")
+			ifNoneMatchHeaders = append(ifNoneMatchHeaders, inm)
+			if inm == "*" {
+				if _, exists := objects[r.URL.Path]; exists {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>`))
+					return
+				}
+			}
+			objects[r.URL.Path] = body
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotImplemented)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:           srv.URL,
+		Region:             "auto",
+		Bucket:             "b",
+		AccessKeyID:        "k",
+		SecretAccessKey:    "s",
+		UsePathStyle:       true,
+		MultipartPartBytes: 512,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// First PutIfAbsent (seekable) creates the object.
+	if err := store.PutIfAbsent(context.Background(), "automation-specs/v1/abc.json.gz", bytes.NewReader([]byte("v1"))); err != nil {
+		t.Fatalf("PutIfAbsent(first) error = %v", err)
+	}
+	// Second PutIfAbsent (non-seekable) hits 412 PreconditionFailed -> nil, original bytes preserved.
+	if err := store.PutIfAbsent(context.Background(), "automation-specs/v1/abc.json.gz", nonSeekReader{r: bytes.NewReader([]byte("v2"))}); err != nil {
+		t.Fatalf("PutIfAbsent(duplicate) error = %v", err)
+	}
+	if got := string(objects["/b/automation-specs/v1/abc.json.gz"]); got != "v1" {
+		t.Fatalf("existing object was overwritten: got %q, want %q", got, "v1")
+	}
+
+	// Multipart PutIfAbsent when key already exists hits 412 on CompleteMultipartUpload -> aborts & returns nil.
+	objects["/b/automation-specs/v1/big.json.gz"] = []byte("already-there")
+	if err := store.PutIfAbsent(context.Background(), "automation-specs/v1/big.json.gz", bytes.NewReader(bytes.Repeat([]byte("z"), 1200))); err != nil {
+		t.Fatalf("PutIfAbsent(multipart duplicate) error = %v", err)
+	}
+	if abortCount != 1 {
+		t.Fatalf("abortCount after multipart 412 = %d, want 1", abortCount)
+	}
+	for i, h := range ifNoneMatchHeaders {
+		if h != "*" {
+			t.Fatalf("request %d If-None-Match = %q, want %q", i, h, "*")
+		}
+	}
+
+	// Non-412 server error still propagates.
+	mu.Lock()
+	failWith500 = true
+	mu.Unlock()
+	if err := store.PutIfAbsent(context.Background(), "automation-specs/v1/err.json.gz", bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatal("expected HTTP 500 error to propagate")
+	}
+}
+
+func TestGetStatAndHeadObject(t *testing.T) {
+	payload := bytes.Repeat([]byte("a"), 1234)
+	var headCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			headCalls++
+			if r.URL.Path == "/b/env/missing" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "env",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	rc, err := store.Get(context.Background(), "packs/blobs/p1.pack", 0, 0)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	defer rc.Close()
+	statter, ok := rc.(interface{ Stat() (os.FileInfo, error) })
+	if !ok {
+		t.Fatalf("Get() reader %T does not implement Stat() (os.FileInfo, error)", rc)
+	}
+	fi, err := statter.Stat()
+	if err != nil || fi.Size() != int64(len(payload)) {
+		t.Fatalf("Stat() = (%v, %v), want size %d", fi, err, len(payload))
+	}
+
+	sz, err := store.Stat(context.Background(), "packs/blobs/p1.pack")
+	if err != nil || sz != int64(len(payload)) {
+		t.Fatalf("Store.Stat() = (%d, %v), want (%d, nil)", sz, err, len(payload))
+	}
+	if _, err := store.Stat(context.Background(), "missing"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("Store.Stat(missing) err = %v, want storage.ErrNotFound", err)
+	}
+	if headCalls != 2 {
+		t.Fatalf("headCalls = %d, want 2", headCalls)
+	}
+}
+
+func TestPresignGetAndRange(t *testing.T) {
+	store, err := New(Config{
+		Endpoint:        "https://r2.example.com",
+		Region:          "auto",
+		Bucket:          "gitslice-test",
+		Prefix:          "/env/prod/",
+		AccessKeyID:     "test-key",
+		SecretAccessKey: "test-secret",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	rawURL, ok, err := store.PresignGet(context.Background(), "blobs/sha256/ab/cd/abcd", 2*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("PresignGet() = (%q, %v, %v), want ok=true, err=nil", rawURL, ok, err)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", rawURL, err)
+	}
+	if parsed.Host != "r2.example.com" {
+		t.Fatalf("presigned host = %q, want r2.example.com", parsed.Host)
+	}
+	if parsed.Path != "/gitslice-test/env/prod/blobs/sha256/ab/cd/abcd" {
+		t.Fatalf("presigned path = %q", parsed.Path)
+	}
+	q := parsed.Query()
+	if q.Get("X-Amz-Signature") == "" {
+		t.Fatalf("missing X-Amz-Signature in %q", rawURL)
+	}
+	if q.Get("X-Amz-Expires") != "120" {
+		t.Fatalf("X-Amz-Expires = %q, want 120", q.Get("X-Amz-Expires"))
+	}
+	if strings.Contains(strings.ToLower(q.Get("X-Amz-SignedHeaders")), "range") {
+		t.Fatalf("full PresignGet should not sign range header: %q", q.Get("X-Amz-SignedHeaders"))
+	}
+
+	// Range presigning signs the Range header (offset=10, length=25 -> bytes=10-34).
+	rangeURL, ok, err := store.PresignGetRange(context.Background(), "packs/blobs/p1.pack", 10, 25, 90*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("PresignGetRange() = (%q, %v, %v)", rangeURL, ok, err)
+	}
+	parsedRange, err := url.Parse(rangeURL)
+	if err != nil {
+		t.Fatalf("url.Parse(rangeURL): %v", err)
+	}
+	if parsedRange.Path != "/gitslice-test/env/prod/packs/blobs/p1.pack" {
+		t.Fatalf("range presigned path = %q", parsedRange.Path)
+	}
+	rq := parsedRange.Query()
+	if rq.Get("X-Amz-Signature") == "" || rq.Get("X-Amz-Expires") != "90" {
+		t.Fatalf("unexpected range presign query: %v", rq)
+	}
+	if !strings.Contains(strings.ToLower(rq.Get("X-Amz-SignedHeaders")), "range") {
+		t.Fatalf("expected range in X-Amz-SignedHeaders, got %q", rq.Get("X-Amz-SignedHeaders"))
+	}
+
+	// Default TTL when ttl <= 0.
+	defaultURL, ok, err := store.PresignGet(context.Background(), "blobs/default-ttl", 0)
+	if err != nil || !ok {
+		t.Fatalf("PresignGet(ttl=0) = (%q, %v, %v)", defaultURL, ok, err)
+	}
+	if dq, _ := url.Parse(defaultURL); dq.Query().Get("X-Amz-Expires") != "300" {
+		t.Fatalf("default X-Amz-Expires = %q, want 300", dq.Query().Get("X-Amz-Expires"))
+	}
+
+	// Invalid key rejected.
+	if _, ok, err := store.PresignGet(context.Background(), "../escape", time.Minute); err == nil || ok {
+		t.Fatalf("expected error for invalid key, got ok=%v err=%v", ok, err)
+	}
+}
+
+func TestDeleteBatchChunksQuietAndIgnoresNoSuchKey(t *testing.T) {
+	var mu sync.Mutex
+	var batchSizes []int
+	var allDeleted []string
+	var sawNonQuiet bool
+	injectAccessDenied := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !r.URL.Query().Has("delete") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		var req struct {
+			Quiet   bool `xml:"Quiet"`
+			Objects []struct {
+				Key string `xml:"Key"`
+			} `xml:"Object"`
+		}
+		if err := xml.Unmarshal(body, &req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		if !req.Quiet {
+			sawNonQuiet = true
+		}
+		batchSizes = append(batchSizes, len(req.Objects))
+		for _, o := range req.Objects {
+			allDeleted = append(allDeleted, o.Key)
+		}
+		failDenied := injectAccessDenied
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/xml")
+		if failDenied {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Error><Key>env/blobs/k0</Key><Code>AccessDenied</Code><Message>denied</Message></Error></DeleteResult>`))
+			return
+		}
+		// Include a NoSuchKey error entry to verify it is ignored cleanly.
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult><Error><Key>env/blobs/missing</Key><Code>NoSuchKey</Code><Message>not found</Message></Error></DeleteResult>`))
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "env",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Empty batch is a no-op.
+	if err := store.DeleteBatch(context.Background(), nil); err != nil {
+		t.Fatalf("DeleteBatch(nil) error = %v", err)
+	}
+	if len(batchSizes) != 0 {
+		t.Fatalf("expected 0 requests for empty DeleteBatch, got %v", batchSizes)
+	}
+
+	// 2,050 unique keys (+ 2 duplicates) -> 3 chunks: 1000, 1000, 50.
+	keys := make([]string, 0, 2052)
+	for i := 0; i < 2050; i++ {
+		keys = append(keys, fmt.Sprintf("blobs/k%04d", i))
+	}
+	keys = append(keys, "blobs/k0000", "blobs/k0001")
+
+	if err := store.DeleteBatch(context.Background(), keys); err != nil {
+		t.Fatalf("DeleteBatch(2050) error = %v", err)
+	}
+	if sawNonQuiet {
+		t.Fatal("DeleteBatch did not set Quiet=true")
+	}
+	if len(batchSizes) != 3 || batchSizes[0] != 1000 || batchSizes[1] != 1000 || batchSizes[2] != 50 {
+		t.Fatalf("batchSizes = %v, want [1000 1000 50]", batchSizes)
+	}
+	if len(allDeleted) != 2050 || allDeleted[0] != "env/blobs/k0000" || allDeleted[2049] != "env/blobs/k2049" {
+		t.Fatalf("unexpected deleted keys count=%d first=%q last=%q", len(allDeleted), allDeleted[0], allDeleted[len(allDeleted)-1])
+	}
+
+	// Invalid key fails closed before making any HTTP call.
+	prevCalls := len(batchSizes)
+	if err := store.DeleteBatch(context.Background(), []string{"blobs/ok", "../escape"}); err == nil {
+		t.Fatal("expected error for invalid key in DeleteBatch")
+	}
+	if len(batchSizes) != prevCalls {
+		t.Fatal("DeleteBatch issued HTTP request despite invalid key")
+	}
+
+	// Non-NoSuchKey error surfaces cleanly.
+	mu.Lock()
+	injectAccessDenied = true
+	mu.Unlock()
+	if err := store.DeleteBatch(context.Background(), []string{"blobs/k0"}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Fatalf("expected AccessDenied error, got %v", err)
+	}
+}
+
+func TestWalkObjectsAndListObjectsPaginationAndPrefixStripping(t *testing.T) {
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 2, 11, 30, 0, 0, time.UTC)
+	t3 := time.Date(2026, 12, 3, 12, 45, 0, 0, time.UTC)
+
+	var pageCalls atomic.Int32
+	var gotPrefixes []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("list-type") != "2" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		pageCalls.Add(1)
+		q := r.URL.Query()
+		mu.Lock()
+		gotPrefixes = append(gotPrefixes, q.Get("prefix"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/xml")
+		switch q.Get("continuation-token") {
+		case "":
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>b</Name>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok-page-2</NextContinuationToken>
+  <Contents><Key>env/prod/blobs/a</Key><Size>11</Size><LastModified>%s</LastModified></Contents>
+  <Contents><Key>env/prod/blobs/b</Key><Size>22</Size><LastModified>%s</LastModified></Contents>
+</ListBucketResult>`, t1.Format(time.RFC3339), t2.Format(time.RFC3339))
+		case "tok-page-2":
+			_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Name>b</Name>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>env/prod/blobs/c</Key><Size>33</Size><LastModified>%s</LastModified></Contents>
+</ListBucketResult>`, t3.Format(time.RFC3339))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "/env//prod/",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	listed, err := store.ListObjects(context.Background(), "blobs/")
+	if err != nil {
+		t.Fatalf("ListObjects() error = %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("ListObjects() len = %d, want 3: %+v", len(listed), listed)
+	}
+	want := []storage.ObjectInfo{
+		{Key: "blobs/a", Size: 11, LastModified: t1},
+		{Key: "blobs/b", Size: 22, LastModified: t2},
+		{Key: "blobs/c", Size: 33, LastModified: t3},
+	}
+	for i := range want {
+		if listed[i].Key != want[i].Key || listed[i].Size != want[i].Size || !listed[i].LastModified.Equal(want[i].LastModified) {
+			t.Fatalf("listed[%d] = %+v, want %+v", i, listed[i], want[i])
+		}
+	}
+	if pageCalls.Load() != 2 {
+		t.Fatalf("pageCalls = %d, want 2", pageCalls.Load())
+	}
+	if gotPrefixes[0] != "env/prod/blobs/" {
+		t.Fatalf("ListObjectsV2 prefix = %q, want env/prod/blobs/", gotPrefixes[0])
+	}
+}
+
+func TestNotFoundWrapsBothStorageErrNotFoundAndFSErrNotExist(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`))
+		}
+	}))
+	defer srv.Close()
+
+	store, err := New(Config{
+		Endpoint:        srv.URL,
+		Region:          "auto",
+		Bucket:          "b",
+		Prefix:          "prod",
+		AccessKeyID:     "k",
+		SecretAccessKey: "s",
+		UsePathStyle:    true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	ctx := context.Background()
+	checkNotFound := func(op string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil", op)
+		}
+		if !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("%s: errors.Is(err, storage.ErrNotFound) = false (%v)", op, err)
+		}
+		if !errors.Is(err, fs.ErrNotExist) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: errors.Is(err, fs.ErrNotExist/os.ErrNotExist) = false (%v)", op, err)
+		}
+		if !strings.HasPrefix(err.Error(), "not found: ") {
+			t.Fatalf("%s: unexpected error string %q", op, err.Error())
+		}
+	}
+
+	_, err = store.Get(ctx, "blobs/sha256:missing", 0, 0)
+	checkNotFound("Get", err)
+
+	_, err = store.Stat(ctx, "packs/trees/missing.pack")
+	checkNotFound("Stat", err)
+
+	err = store.Copy(ctx, "blobs/sha256:dst", "staging/missing")
+	checkNotFound("Copy", err)
 }

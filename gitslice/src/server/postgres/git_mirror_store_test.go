@@ -75,12 +75,45 @@ func TestGitMirrorStore(t *testing.T) {
 	if m.Failures != 1 || m.LastError != "rejected" || m.LastPushedCommit != "abc" {
 		t.Fatalf("after a failure: %+v", m)
 	}
+	if failed, err := mirrors.ListFailedPushMirrors(ctx, "user_alice"); err != nil || len(failed) != 1 || failed[0].SliceID != slice.Id {
+		t.Fatalf("admin failed mirrors = %+v, %v", failed, err)
+	}
+	if failed, err := mirrors.ListFailedPushMirrors(ctx, "user_bob"); err != nil || len(failed) != 0 {
+		t.Fatalf("writer failed mirrors = %+v, %v", failed, err)
+	}
 	// "Push now" clears the backoff.
 	if err := mirrors.MarkGitMirrorsPending(ctx, []string{slice.Id}, true); err != nil {
 		t.Fatal(err)
 	}
 	if again, _ := mirrors.ClaimDueGitMirrors(ctx, 10, time.Minute); len(again) != 1 {
 		t.Fatal("push now did not make it due")
+	}
+	if err := mirrors.ReleaseGitMirrorLease(ctx, slice.Id); err != nil {
+		t.Fatal(err)
+	}
+	// Dismissing the alert persists the dismissed reason until reset.
+	m, err = mirrors.DismissGitMirrorAlert(ctx, slice.Id, "sync_failed")
+	if err != nil || m.AlertDismissedReason != "sync_failed" || m.AlertDismissedAt.IsZero() {
+		t.Fatalf("DismissGitMirrorAlert = %+v, %v", m, err)
+	}
+	// Pausing stops claiming and excludes from failed push alerts.
+	m, err = mirrors.SetGitMirrorPaused(ctx, slice.Id, true)
+	if err != nil || !m.Paused {
+		t.Fatalf("SetGitMirrorPaused(true) = %+v, %v", m, err)
+	}
+	if failed, err := mirrors.ListFailedPushMirrors(ctx, "user_alice"); err != nil || len(failed) != 0 {
+		t.Fatalf("paused mirror in ListFailedPushMirrors = %+v, %v", failed, err)
+	}
+	if again, _ := mirrors.ClaimDueGitMirrors(ctx, 10, time.Minute); len(again) != 0 {
+		t.Fatal("paused mirror was claimed")
+	}
+	// Resuming unpauses, clears dismissal, and makes the mirror due.
+	m, err = mirrors.SetGitMirrorPaused(ctx, slice.Id, false)
+	if err != nil || m.Paused || m.AlertDismissedReason != "" || !m.Pending() {
+		t.Fatalf("SetGitMirrorPaused(false) = %+v, %v", m, err)
+	}
+	if again, _ := mirrors.ClaimDueGitMirrors(ctx, 10, time.Minute); len(again) != 1 {
+		t.Fatal("resumed mirror did not become due")
 	}
 	list, err := mirrors.ListGitMirrors(ctx)
 	if err != nil || len(list) != 1 {
@@ -251,5 +284,22 @@ func TestGitMirrorFollowModePersistenceAndPromotion(t *testing.T) {
 	}
 	if repointed.LastPushedCommit != "" || repointed.LastPushedNative != "" {
 		t.Fatalf("repointed mirror retained stale commit: %+v", repointed)
+	}
+
+	// Seeding an empty mirror (or creating a mirror with a seed) persists LastPushedCommit.
+	seeded, err := mirrors.PutGitMirror(ctx, storage.GitMirror{
+		SliceID:          slice.Id,
+		URL:              "https://github.com/acme/other.git",
+		Branch:           "main",
+		Mode:             storage.GitMirrorModeFollow,
+		CreatedBy:        "user_alice",
+		LastPushedCommit: "gitsha_seeded",
+		LastPushedNative: "sha256:native_seeded",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seeded.LastPushedCommit != "gitsha_seeded" || seeded.LastPushedNative != "sha256:native_seeded" {
+		t.Fatalf("seeded mirror = %+v", seeded)
 	}
 }

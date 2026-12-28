@@ -170,24 +170,53 @@ func normalizeConfigRel(filename string) string {
 }
 
 // ConfigDir extracts the enclosing directory path (e.g. "/acme/app") from a
-// config path such as "/acme/app/.gitslice/owners.yaml".
+// config path such as "/acme/app/.gitslice/owners.yaml",
+// "/acme/app/.gitslice/config.yaml", "/acme/app/.gitslice/automations/ci.yaml",
+// or "/acme/app/.gitslice/workflows/deploy.yaml".
 func ConfigDir(configPath, filename string) string {
-	rel := normalizeConfigRel(filename)
-	if rel == "" {
-		return path.Dir(path.Dir(configPath))
+	cleaned := cleanSlashPath(configPath)
+	if cleaned == "" {
+		return ""
 	}
-	return strings.TrimSuffix(configPath, "/"+rel)
+	if IsAutomationSplitPath(cleaned) {
+		return AutomationSplitDir(cleaned)
+	}
+	if IsWorkflowPath(cleaned) {
+		return WorkflowDir(cleaned)
+	}
+	if rel := normalizeConfigRel(filename); rel != "" {
+		if cleaned == rel {
+			return ""
+		}
+		if strings.HasSuffix(cleaned, "/"+rel) {
+			dir := strings.TrimSuffix(cleaned, "/"+rel)
+			if dir == "" {
+				return "/"
+			}
+			return dir
+		}
+	}
+	if cleaned == UnifiedConfigPath {
+		return ""
+	}
+	if strings.HasSuffix(cleaned, "/"+UnifiedConfigPath) {
+		dir := strings.TrimSuffix(cleaned, "/"+UnifiedConfigPath)
+		if dir == "" {
+			return "/"
+		}
+		return dir
+	}
+	dir := path.Dir(path.Dir(cleaned))
+	if dir == "." {
+		return ""
+	}
+	return dir
 }
 
-// ConfigPaths returns candidate .gitslice/<filename> paths for filePath ordered
-// nearest-first, bounded at /<account>/.gitslice/<filename> (never walking to
-// "/.gitslice/<filename>"). When account is empty, the account segment is
-// inferred from filePath.
-func ConfigPaths(account, filePath, filename string) []string {
-	cfgRel := normalizeConfigRel(filename)
-	if cfgRel == "" {
-		return nil
-	}
+// FolderSpine returns candidate ancestor folders for filePath ordered
+// nearest-first, bounded at /<account> (never walking to "/"). When account is
+// empty, the account segment is inferred from filePath.
+func FolderSpine(account, filePath string) []string {
 	fp := strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/"))
 	if fp == "" {
 		return nil
@@ -214,12 +243,38 @@ func ConfigPaths(account, filePath, filename string) []string {
 
 	var out []string
 	for dir := path.Dir(cleaned); dir != "/" && dir != "."; dir = path.Dir(dir) {
-		out = append(out, path.Join(dir, cfgRel))
+		out = append(out, dir)
 		if dir == acctRoot {
 			break
 		}
 	}
 	return out
+}
+
+// ConfigPaths returns candidate .gitslice/<filename> paths for filePath ordered
+// nearest-first, bounded at /<account>/.gitslice/<filename> (never walking to
+// "/.gitslice/<filename>"). When account is empty, the account segment is
+// inferred from filePath.
+func ConfigPaths(account, filePath, filename string) []string {
+	cfgRel := normalizeConfigRel(filename)
+	if cfgRel == "" {
+		return nil
+	}
+	dirs := FolderSpine(account, filePath)
+	if len(dirs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		out = append(out, path.Join(dir, cfgRel))
+	}
+	return out
+}
+
+// UnifiedConfigPaths returns candidate .gitslice/config.yaml paths for filePath
+// ordered nearest-first, bounded at /<account>/.gitslice/config.yaml.
+func UnifiedConfigPaths(account, filePath string) []string {
+	return ConfigPaths(account, filePath, UnifiedConfigName)
 }
 
 // ReadConfigFunc reads raw config bytes at (treeID, configPath), returning
@@ -228,6 +283,11 @@ type ReadConfigFunc func(ctx context.Context, treeID, configPath string) (data [
 
 // ParseConfigFunc parses raw YAML bytes for the folder dir (e.g. "/acme/app").
 type ParseConfigFunc[T any] func(dir string, data []byte) (T, error)
+
+// ParseSectionFunc extracts and parses one section from a unified
+// .gitslice/config.yaml document for folder dir. It returns ok=false with nil
+// error when the section is not declared in config.yaml.
+type ParseSectionFunc[T any] func(dir string, data []byte) (T, bool, error)
 
 type cacheKey struct {
 	treeID     string
@@ -240,23 +300,34 @@ type cacheEntry[T any] struct {
 	err   error
 }
 
-// Resolver memoizes parsed .gitslice/<filename> structs by (treeID, configPath).
+// Resolver memoizes parsed .gitslice/ config structs by (treeID, configPath).
 type Resolver[T any] struct {
-	filename string
-	read     ReadConfigFunc
-	parse    ParseConfigFunc[T]
+	filename     string
+	read         ReadConfigFunc
+	parse        ParseConfigFunc[T]
+	parseUnified ParseSectionFunc[T]
 
 	mu    sync.Mutex
 	cache map[cacheKey]cacheEntry[T]
 }
 
-// NewResolver constructs a memoized config resolver for filename.
+// NewResolver constructs a memoized config resolver for a single filename.
 func NewResolver[T any](filename string, read ReadConfigFunc, parse ParseConfigFunc[T]) *Resolver[T] {
 	return &Resolver[T]{
 		filename: filename,
 		read:     read,
 		parse:    parse,
 		cache:    make(map[cacheKey]cacheEntry[T]),
+	}
+}
+
+// NewSectionResolver constructs a memoized config resolver that reads a section
+// strictly from .gitslice/config.yaml via parseUnified.
+func NewSectionResolver[T any](read ReadConfigFunc, parseUnified ParseSectionFunc[T]) *Resolver[T] {
+	return &Resolver[T]{
+		read:         read,
+		parseUnified: parseUnified,
+		cache:        make(map[cacheKey]cacheEntry[T]),
 	}
 }
 
@@ -272,7 +343,7 @@ func (r *Resolver[T]) Resolve(ctx context.Context, treeID, configPath string) (T
 	r.mu.Unlock()
 
 	var zero T
-	if r.read == nil || r.parse == nil {
+	if r.read == nil || (r.parse == nil && r.parseUnified == nil) {
 		return zero, false, errors.New("config resolver is not configured")
 	}
 	data, ok, err := r.read(ctx, treeID, configPath)
@@ -282,12 +353,26 @@ func (r *Resolver[T]) Resolve(ctx context.Context, treeID, configPath string) (T
 		entry = cacheEntry[T]{err: err}
 	case !ok:
 		entry = cacheEntry[T]{ok: false}
-	default:
-		parsed, parseErr := r.parse(ConfigDir(configPath, r.filename), data)
-		if parseErr != nil {
+	case IsUnifiedConfigPath(configPath) && r.parseUnified != nil:
+		parsed, present, parseErr := r.parseUnified(ConfigDir(configPath, UnifiedConfigName), data)
+		switch {
+		case parseErr != nil:
 			entry = cacheEntry[T]{err: parseErr}
-		} else {
+		case !present:
+			entry = cacheEntry[T]{ok: false}
+		default:
 			entry = cacheEntry[T]{value: parsed, ok: true}
+		}
+	default:
+		if r.parse == nil {
+			entry = cacheEntry[T]{ok: false}
+		} else {
+			parsed, parseErr := r.parse(ConfigDir(configPath, r.filename), data)
+			if parseErr != nil {
+				entry = cacheEntry[T]{err: parseErr}
+			} else {
+				entry = cacheEntry[T]{value: parsed, ok: true}
+			}
 		}
 	}
 
@@ -301,12 +386,42 @@ func (r *Resolver[T]) Resolve(ctx context.Context, treeID, configPath string) (T
 	return entry.value, entry.ok, entry.err
 }
 
-// Nearest walks ConfigPaths(account, filePath, filename) nearest-first and
-// returns the first config file that exists in treeID.
+// ResolveInDir resolves the config in folder dir. Section resolvers read
+// strictly from <dir>/.gitslice/config.yaml.
+func (r *Resolver[T]) ResolveInDir(ctx context.Context, treeID, dir string) (string, T, bool, error) {
+	var zero T
+	if r.parseUnified != nil {
+		unifiedPath := ConfigPathForDir(dir, UnifiedConfigName)
+		val, ok, err := r.Resolve(ctx, treeID, unifiedPath)
+		if err != nil {
+			return "", zero, false, err
+		}
+		if ok {
+			return unifiedPath, val, true, nil
+		}
+		return "", zero, false, nil
+	}
+	if r.filename != "" && r.parse != nil {
+		cfgPath := ConfigPathForDir(dir, r.filename)
+		if cfgPath != "" {
+			val, ok, err := r.Resolve(ctx, treeID, cfgPath)
+			if err != nil {
+				return "", zero, false, err
+			}
+			if ok {
+				return cfgPath, val, true, nil
+			}
+		}
+	}
+	return "", zero, false, nil
+}
+
+// Nearest walks ancestor folders of filePath nearest-first (bounded at
+// /<account>) and returns the first config file that defines this section.
 func (r *Resolver[T]) Nearest(ctx context.Context, treeID, account, filePath string) (string, T, bool, error) {
 	var zero T
-	for _, cfg := range ConfigPaths(account, filePath, r.filename) {
-		val, ok, err := r.Resolve(ctx, treeID, cfg)
+	for _, dir := range FolderSpine(account, filePath) {
+		cfg, val, ok, err := r.ResolveInDir(ctx, treeID, dir)
 		if err != nil {
 			return "", zero, false, err
 		}

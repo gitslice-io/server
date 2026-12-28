@@ -41,7 +41,11 @@ func newMemoryHandlers() (*memory.Stores, *Handlers) {
 		Slices:      mem.Slices,
 		Agents:      mem.Agents,
 		Checks:      events.WrapChecks(mem.Checks, dispatcher),
+		Issues:      mem.Issues,
+		Releases:    mem.Releases,
+		CodeIntel:   mem.CodeIntel,
 		Automations: mem.Automations,
+		Projectors:  mem.Projectors,
 	}, mem.Objects, nil, Options{
 		AutomationEngine: engine,
 	})

@@ -4,9 +4,7 @@ package automationspec
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"path"
 	"regexp"
@@ -19,6 +17,8 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"gitslice.io/gitslice/contracts/checks"
+	"gitslice.io/gitslice/contracts/gitslicecfg"
+	"gitslice.io/gitslice/contracts/model"
 )
 
 // Events a trigger can listen for: the recorded events (internal/events) and
@@ -33,13 +33,26 @@ const (
 	EventChangesetAbandoned = "changeset.abandoned"
 	EventChangesetMirrored  = "changeset.mirrored"
 	EventCheckRunCompleted  = "check_run.completed"
+	EventIssueCreated       = "issue.created"
+	EventIssueUpdated       = "issue.updated"
+	EventIssueCommented     = "issue.commented"
+	EventIssueLabeled       = "issue.labeled"
+	EventIssueAssigned      = "issue.assigned"
+	EventIssueClosed        = "issue.closed"
+	EventIssueReopened      = "issue.reopened"
+	EventSchedule           = "schedule"
+	EventInboundWebhook     = "webhook"
 	EventManual             = "manual"
 )
 
 var eventNames = map[string]bool{
 	EventPush: true, EventTagCreated: true, EventChangesetCreated: true, EventChangesetUpdated: true,
 	EventChangesetApproved: true, EventChangesetSubmitted: true, EventChangesetAbandoned: true,
-	EventChangesetMirrored: true, EventCheckRunCompleted: true, EventManual: true,
+	EventChangesetMirrored: true, EventCheckRunCompleted: true,
+	EventIssueCreated: true, EventIssueUpdated: true, EventIssueCommented: true,
+	EventIssueLabeled: true, EventIssueAssigned: true, EventIssueClosed: true, EventIssueReopened: true,
+	EventSchedule: true, EventInboundWebhook: true,
+	EventManual: true,
 }
 
 // Kinds of change to a file.
@@ -92,13 +105,43 @@ const RunTokenSecret = "RUN_TOKEN"
 
 // Limits.
 const (
-	DefaultTimeout = time.Hour
-	MaxTimeout     = 7 * 24 * time.Hour
-	MaxRetry       = 5
+	DefaultTimeout     = time.Hour
+	MaxTimeout         = 7 * 24 * time.Hour
+	MaxRetry           = 5
+	MaxDisplayNameLen  = 120
+	MaxAutomationIDLen = 255
+	MaxFolderLen       = 512
+)
+
+// Source origins recording where an automation definition was authored.
+const (
+	SourceOriginChecks       = "checks"
+	SourceOriginAutomations  = "automations"
+	SourceOriginWorkflowFile = "workflow_file"
 )
 
 // FileName is where automations live in a folder.
 const FileName = ".gitslice/automations.yaml"
+
+// DockerfileName is the standard folder-local CI Dockerfile inside .gitslice/.
+// When present, action.bash automations in the same folder without an explicit
+// image, build.dockerfile, or runs_on automatically default to building it.
+const DockerfileName = ".gitslice/Dockerfile"
+
+// LocalCI policies control whether containerized local check runs uploaded
+// with a patchset (BundledCheckRuns) may skip hosted CI auto-dispatch and
+// satisfy required checks on submit.
+const (
+	// LocalCIReview (default) skips hosted CI auto-dispatch for verified
+	// containerized local runs from trusted authors and allows submit once a
+	// qualified reviewer approves the patchset (or a reviewer triggers hosted CI).
+	LocalCIReview = "review"
+	// LocalCITrusted allows verified containerized local runs from trusted
+	// authors to satisfy required checks directly on submit.
+	LocalCITrusted = "trusted"
+	// LocalCIOff disables local check acceptance and always runs hosted CI.
+	LocalCIOff = "off"
+)
 
 // LegacyFileName is FileName's old name. It is not read; listing a folder
 // that still has one reports it as a problem.
@@ -114,11 +157,18 @@ type File struct {
 
 // Automation is one entry of an automations file.
 type Automation struct {
+	Enabled        *bool                `json:"enabled,omitempty"`
+	DisplayName    string               `json:"display_name,omitempty"`
 	Description    string               `json:"description,omitempty"`
+	Slice          string               `json:"slice,omitempty"`
+	SourceOrigin   string               `json:"source_origin,omitempty"`
 	On             []string             `json:"on"`
 	Paths          []string             `json:"paths,omitempty"`
 	Changes        []string             `json:"changes,omitempty"`
 	Refs           []string             `json:"refs,omitempty"`
+	Filter         *EventFilter         `json:"filter,omitempty"`
+	Schedule       *ScheduleSpec        `json:"schedule,omitempty"`
+	Webhook        *InboundWebhookSpec  `json:"webhook,omitempty"`
 	Inputs         map[string]InputSpec `json:"inputs,omitempty"`
 	Manual         *ManualPolicy        `json:"manual,omitempty"`
 	Secrets        []string             `json:"secrets,omitempty"`
@@ -128,6 +178,7 @@ type Automation struct {
 	Egress         string               `json:"egress,omitempty"`
 	Checks         []string             `json:"checks,omitempty"`
 	Required       bool                 `json:"required,omitempty"`
+	LocalCI        string               `json:"local_ci,omitempty"`
 	Concurrency    string               `json:"concurrency"`
 	// ConcurrencyGroup: no two runs of the account's automations in this
 	// group run at once; the others wait their turn, oldest first.
@@ -137,6 +188,13 @@ type Automation struct {
 	TimeoutExplicit bool          `json:"timeout_explicit,omitempty"`
 	Retry           int           `json:"retry,omitempty"`
 	Action          Action        `json:"action"`
+}
+
+// IsEnabled reports whether this automation is active. Omitting enabled in
+// .gitslice/automations.yaml defaults to true; setting enabled: false pauses
+// all event, schedule, webhook, and manual runs via versioned file control.
+func (a Automation) IsEnabled() bool {
+	return a.Enabled == nil || *a.Enabled
 }
 
 // Action is what an automation does: an HTTP call, a worker script, bash in a
@@ -154,12 +212,31 @@ type Action struct {
 	Uses *UsesAction `json:"uses,omitempty"`
 	// Steps executes a sequential multi-step pipeline.
 	Steps []StepSpec `json:"steps,omitempty"`
+	// Agent runs a local BYOA coding/business agent on an opted-in runner.
+	Agent *AgentAction `json:"agent,omitempty"`
 }
 
-// UsesAction invokes a reusable automation template at Ref with static/interpolated inputs.
+// UsesAction invokes a reusable automation template at Ref with static/interpolated inputs
+// and optional caller execution overrides for bash templates.
 type UsesAction struct {
-	Ref  string            `json:"ref"`
-	With map[string]string `json:"with,omitempty"`
+	Ref              string            `json:"ref"`
+	With             map[string]string `json:"with,omitempty"`
+	Size             string            `json:"size,omitempty"`
+	RunsOn           []string          `json:"runs_on,omitempty"`
+	Image            string            `json:"image,omitempty"`
+	Include          []string          `json:"include,omitempty"`
+	Exclude          []string          `json:"exclude,omitempty"`
+	Cache            []BashCacheSpec   `json:"cache,omitempty"`
+	ContainerNetwork *bool             `json:"container_network,omitempty"`
+}
+
+// HasBashOverrides reports whether the caller specified any execution overrides
+// on action.uses (size, runs_on, image, include, exclude, cache, or network).
+func (u *UsesAction) HasBashOverrides() bool {
+	if u == nil {
+		return false
+	}
+	return u.Size != "" || len(u.RunsOn) > 0 || u.Image != "" || len(u.Include) > 0 || len(u.Exclude) > 0 || len(u.Cache) > 0 || u.ContainerNetwork != nil
 }
 
 // StepSpec is one sequential step in an ActionSteps pipeline.
@@ -236,11 +313,17 @@ func (r *rawSecrets) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type rawAutomation struct {
+	Enabled     *bool                   `yaml:"enabled"`
+	DisplayName string                  `yaml:"display_name"`
 	Description string                  `yaml:"description"`
+	Slice       string                  `yaml:"slice"`
 	On          []string                `yaml:"on"`
 	Paths       []string                `yaml:"paths"`
 	Changes     []string                `yaml:"changes"`
 	Refs        []string                `yaml:"refs"`
+	Filter      *rawEventFilter         `yaml:"filter"`
+	Schedule    *rawScheduleSpec        `yaml:"schedule"`
+	Webhook     *rawInboundWebhookSpec  `yaml:"webhook"`
 	Inputs      map[string]rawInputSpec `yaml:"inputs"`
 	Manual      *rawManualPolicy        `yaml:"manual"`
 	Secrets     rawSecrets              `yaml:"secrets"`
@@ -249,6 +332,7 @@ type rawAutomation struct {
 	Egress      string                  `yaml:"egress"`
 	Checks      []string                `yaml:"checks"`
 	Required    *bool                   `yaml:"required"`
+	LocalCI     string                  `yaml:"local_ci"`
 	Concurrency string                  `yaml:"concurrency"`
 	// ConcurrencyGroup names a lock shared with the account's other
 	// automations in the same group.
@@ -259,28 +343,43 @@ type rawAutomation struct {
 }
 
 type rawAction struct {
-	HTTP   *rawHTTP       `yaml:"http"`
-	Worker string         `yaml:"worker"`
-	Bash   *rawBashAction `yaml:"bash"`
-	Uses   string         `yaml:"uses"`
-	With   map[string]any `yaml:"with"`
-	Steps  []rawStep      `yaml:"steps"`
+	HTTP    *rawHTTP           `yaml:"http"`
+	Worker  string             `yaml:"worker"`
+	Bash    *rawBashAction     `yaml:"bash"`
+	Uses    string             `yaml:"uses"`
+	With    map[string]any     `yaml:"with"`
+	Size    string             `yaml:"size"`
+	RunsOn  rawRunsOn          `yaml:"runs_on"`
+	Image   string             `yaml:"image"`
+	Include []string           `yaml:"include"`
+	Exclude []string           `yaml:"exclude"`
+	Cache   []rawBashCacheSpec `yaml:"cache"`
+	Network *bool              `yaml:"network"`
+	Steps   []rawStep          `yaml:"steps"`
+	Agent   *rawAgentAction    `yaml:"agent"`
 }
 
 type rawStep struct {
-	ID      string         `yaml:"id"`
-	Name    string         `yaml:"name"`
-	If      string         `yaml:"if"`
-	Secrets rawSecrets     `yaml:"secrets"`
-	Reveal  []string       `yaml:"reveal"`
-	Network []string       `yaml:"network"`
-	Egress  string         `yaml:"egress"`
-	Timeout string         `yaml:"timeout"`
-	HTTP    *rawHTTP       `yaml:"http"`
-	Worker  string         `yaml:"worker"`
-	Bash    *rawBashAction `yaml:"bash"`
-	Uses    string         `yaml:"uses"`
-	With    map[string]any `yaml:"with"`
+	ID               string             `yaml:"id"`
+	Name             string             `yaml:"name"`
+	If               string             `yaml:"if"`
+	Secrets          rawSecrets         `yaml:"secrets"`
+	Reveal           []string           `yaml:"reveal"`
+	Network          []string           `yaml:"network"`
+	Egress           string             `yaml:"egress"`
+	Timeout          string             `yaml:"timeout"`
+	HTTP             *rawHTTP           `yaml:"http"`
+	Worker           string             `yaml:"worker"`
+	Bash             *rawBashAction     `yaml:"bash"`
+	Uses             string             `yaml:"uses"`
+	With             map[string]any     `yaml:"with"`
+	Size             string             `yaml:"size"`
+	RunsOn           rawRunsOn          `yaml:"runs_on"`
+	Image            string             `yaml:"image"`
+	Include          []string           `yaml:"include"`
+	Exclude          []string           `yaml:"exclude"`
+	Cache            []rawBashCacheSpec `yaml:"cache"`
+	ContainerNetwork *bool              `yaml:"container_network"`
 }
 
 type rawHTTP struct {
@@ -298,78 +397,6 @@ var (
 	// SecretRef matches ${{ secrets.NAME }} in an HTTP action.
 	SecretRef = regexp.MustCompile(`\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}`)
 )
-
-const (
-	maxYAMLAliasDepth = 32
-	maxYAMLAliasNodes = 10000
-)
-
-func cloneYAMLNodeWithoutAliases(n *yaml.Node, depth int, count *int) (*yaml.Node, error) {
-	if n == nil {
-		return nil, nil
-	}
-	if depth > maxYAMLAliasDepth {
-		return nil, fmt.Errorf("yaml alias nesting exceeds %d levels", maxYAMLAliasDepth)
-	}
-	*count++
-	if *count > maxYAMLAliasNodes {
-		return nil, fmt.Errorf("yaml node count exceeds %d", maxYAMLAliasNodes)
-	}
-	if n.Kind == yaml.AliasNode {
-		if n.Alias == nil {
-			return nil, fmt.Errorf("unresolved yaml alias %q", n.Value)
-		}
-		return cloneYAMLNodeWithoutAliases(n.Alias, depth+1, count)
-	}
-	cp := *n
-	cp.Anchor = ""
-	cp.HeadComment = ""
-	cp.LineComment = ""
-	cp.FootComment = ""
-	if len(n.Content) > 0 {
-		cp.Content = make([]*yaml.Node, len(n.Content))
-		for i, child := range n.Content {
-			resolved, err := cloneYAMLNodeWithoutAliases(child, depth+1, count)
-			if err != nil {
-				return nil, err
-			}
-			cp.Content[i] = resolved
-		}
-	}
-	return &cp, nil
-}
-
-// decodeNodeStrict decodes one yaml.Node into dst with KnownFields(true)
-// enforced at every nesting depth (yaml.Node.Decode does not enforce
-// KnownFields).
-func decodeNodeStrict(node *yaml.Node, dst any) error {
-	if node == nil || node.Kind == 0 {
-		return nil
-	}
-	nodes := 0
-	resolved, err := cloneYAMLNodeWithoutAliases(node, 0, &nodes)
-	if err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	if err := enc.Encode(resolved); err != nil {
-		_ = enc.Close()
-		return err
-	}
-	if err := enc.Close(); err != nil {
-		return err
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(buf.Bytes()))
-	dec.KnownFields(true)
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		return err
-	}
-	return nil
-}
 
 // ParsePartial parses an automations.yaml file while isolating per-automation
 // decode and validation failures. File-level structural errors (invalid YAML
@@ -422,7 +449,7 @@ func ParsePartial(data []byte) (*File, []AutomationProblem, error) {
 		}
 		node := raw.Automations[name]
 		var rawAuto rawAutomation
-		if err := decodeNodeStrict(&node, &rawAuto); err != nil {
+		if err := gitslicecfg.DecodeNodeStrict(&node, &rawAuto); err != nil {
 			problems = append(problems, AutomationProblem{
 				Name:    name,
 				Message: fmt.Sprintf("automation %s: %v", name, err),
@@ -437,6 +464,7 @@ func ParsePartial(data []byte) (*File, []AutomationProblem, error) {
 			})
 			continue
 		}
+		trigger.SourceOrigin = SourceOriginAutomations
 		out.Automations[name] = trigger
 	}
 	return out, problems, nil
@@ -467,18 +495,30 @@ func hasAnyChangesetEvent(events []string) bool {
 
 func parseAutomation(name string, raw rawAutomation, defaults *Defaults, services map[string]checks.Service) (Automation, error) {
 	var t Automation
+	if raw.Enabled != nil {
+		v := *raw.Enabled
+		t.Enabled = &v
+	}
+	t.DisplayName = strings.TrimSpace(raw.DisplayName)
+	if len(t.DisplayName) > MaxDisplayNameLen {
+		return t, fmt.Errorf("display_name is longer than %d bytes", MaxDisplayNameLen)
+	}
 	t.Description = strings.TrimSpace(raw.Description)
 	if len(t.Description) > MaxDescriptionLen {
 		return t, fmt.Errorf("description is longer than %d bytes", MaxDescriptionLen)
+	}
+	if rawSlice := strings.TrimSpace(raw.Slice); rawSlice != "" {
+		acct, slug, ok := model.SplitSliceHandle(rawSlice)
+		if !ok {
+			return t, fmt.Errorf("slice %q must be account/slice", raw.Slice)
+		}
+		t.Slice = model.FormatSliceRef(acct, slug)
 	}
 	if len(raw.On) == 0 {
 		return t, fmt.Errorf("on is required")
 	}
 	for _, event := range raw.On {
 		event = strings.TrimSpace(event)
-		if event == "schedule" {
-			return t, fmt.Errorf("schedule is not supported yet")
-		}
 		if !eventNames[event] {
 			return t, fmt.Errorf("unknown event %q", event)
 		}
@@ -510,12 +550,27 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		}
 		t.Refs = appendUnique(t.Refs, ref)
 	}
+	filter, err := parseEventFilter(raw.Filter)
+	if err != nil {
+		return t, err
+	}
+	t.Filter = filter
+	sched, err := parseScheduleSpec(raw.Schedule, t.On)
+	if err != nil {
+		return t, err
+	}
+	t.Schedule = sched
 	secrets, bindings, err := parseSecretSpecs(raw.Secrets)
 	if err != nil {
 		return t, err
 	}
 	t.Secrets = secrets
 	t.SecretBindings = bindings
+	wh, err := parseInboundWebhookSpec(raw.Webhook, t.On, t.Secrets)
+	if err != nil {
+		return t, err
+	}
+	t.Webhook = wh
 	inputs, err := parseInputs(raw.Inputs)
 	if err != nil {
 		return t, err
@@ -549,6 +604,14 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		}
 		t.Checks = appendUnique(t.Checks, name)
 	}
+	localCI, err := parseLocalCIPolicy(raw.LocalCI)
+	if err != nil {
+		return t, err
+	}
+	if localCI == "" && defaults != nil {
+		localCI = defaults.LocalCI
+	}
+	t.LocalCI = localCI
 	switch raw.Concurrency {
 	case "":
 		t.Concurrency = ConcurrencyParallel
@@ -563,8 +626,8 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		return t, fmt.Errorf("concurrency %q (use cancel-superseded, serial, collapse-queued or parallel)", raw.Concurrency)
 	}
 	if group := strings.TrimSpace(raw.ConcurrencyGroup); group != "" {
-		if !groupNamePattern.MatchString(group) {
-			return t, fmt.Errorf("concurrency_group %q: use letters, digits, ., _ and -, at most 64", group)
+		if !validConcurrencyGroupSpec(group) {
+			return t, fmt.Errorf("concurrency_group %q: use letters, digits, ., _, - (or {{event.*}} templates), at most 96", group)
 		}
 		if raw.Concurrency != "" && !IsSerializedConcurrency(raw.Concurrency) {
 			return t, fmt.Errorf("concurrency_group runs one at a time: drop concurrency or set it to serial or collapse-queued")
@@ -584,17 +647,30 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		raw.Action.Bash != nil,
 		strings.TrimSpace(raw.Action.Uses) != "",
 		raw.Action.Steps != nil,
+		raw.Action.Agent != nil,
 	} {
 		if set {
 			kinds++
 		}
 	}
+	usesOverrides := rawUsesOverrides{
+		Size:             raw.Action.Size,
+		RunsOn:           raw.Action.RunsOn,
+		Image:            raw.Action.Image,
+		Include:          raw.Action.Include,
+		Exclude:          raw.Action.Exclude,
+		Cache:            raw.Action.Cache,
+		ContainerNetwork: raw.Action.Network,
+	}
 	if len(raw.Action.With) > 0 && strings.TrimSpace(raw.Action.Uses) == "" {
 		return t, fmt.Errorf("action.with requires action.uses")
 	}
+	if usesOverrides.hasAny() && strings.TrimSpace(raw.Action.Uses) == "" {
+		return t, fmt.Errorf("action execution overrides (size, runs_on, image, include, exclude, cache, network) require action.uses")
+	}
 	switch {
 	case kinds > 1:
-		return t, fmt.Errorf("action takes one of http, worker, bash, uses or steps")
+		return t, fmt.Errorf("action takes one of http, worker, bash, uses, steps or agent")
 	case raw.Action.HTTP != nil:
 		action, err := parseHTTP(*raw.Action.HTTP, t.Secrets)
 		if err != nil {
@@ -627,9 +703,14 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		t.Egress = egress
 		t.Action = Action{Kind: ActionBash, Bash: bash}
 	case strings.TrimSpace(raw.Action.Uses) != "":
-		uses, err := parseUsesAction(raw.Action.Uses, raw.Action.With)
+		uses, err := parseUsesAction(raw.Action.Uses, raw.Action.With, usesOverrides, t.Network, t.Egress)
 		if err != nil {
 			return t, err
+		}
+		if t.Slice != "" {
+			if err := validateSliceBoundIncludePaths("action.include", t.Slice, uses.Include); err != nil {
+				return t, err
+			}
 		}
 		if t.Egress != "" && t.Egress != EgressOffline && t.Egress != EgressHTTPGate && t.Egress != EgressDirect {
 			return t, fmt.Errorf("egress %q (use offline, http-gate or direct)", t.Egress)
@@ -641,12 +722,24 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 			return t, err
 		}
 		t.Action = Action{Kind: ActionSteps, Steps: steps}
+	case raw.Action.Agent != nil:
+		if t.Egress != "" {
+			return t, fmt.Errorf("egress applies to bash actions only")
+		}
+		agentAction, err := parseAgentAction(*raw.Action.Agent)
+		if err != nil {
+			return t, err
+		}
+		if t.Slice != "" && agentAction.Slice != "" && !strings.EqualFold(t.Slice, agentAction.Slice) {
+			return t, fmt.Errorf("slice %q conflicts with action.agent.slice %q", t.Slice, agentAction.Slice)
+		}
+		t.Action = Action{Kind: ActionAgent, Agent: agentAction}
 	default:
-		return t, fmt.Errorf("action needs http, worker, bash, uses or steps")
+		return t, fmt.Errorf("action needs http, worker, bash, uses, steps or agent")
 	}
 	httpAllowsGroup := t.Action.Kind == ActionHTTP && t.Action.HTTP != nil && t.Action.HTTP.WaitForCallback
-	if t.ConcurrencyGroup != "" && t.Action.Kind != ActionWorker && t.Action.Kind != ActionBash && t.Action.Kind != ActionUses && t.Action.Kind != ActionSteps && !httpAllowsGroup {
-		return t, fmt.Errorf("concurrency_group applies to worker, bash, uses, steps, and wait_for_callback http actions")
+	if t.ConcurrencyGroup != "" && t.Action.Kind != ActionWorker && t.Action.Kind != ActionBash && t.Action.Kind != ActionUses && t.Action.Kind != ActionSteps && t.Action.Kind != ActionAgent && !httpAllowsGroup {
+		return t, fmt.Errorf("concurrency_group applies to worker, bash, uses, steps, agent, and wait_for_callback http actions")
 	}
 	required := false
 	if raw.Required != nil {
@@ -658,6 +751,9 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 		}
 	}
 	if required {
+		if t.Slice != "" {
+			return t, fmt.Errorf("slice %q cannot be combined with required: true; slice-bound required checks are deferred until unified obligation resolution", t.Slice)
+		}
 		if len(t.Checks) == 0 {
 			if t.Action.Kind == ActionBash && name != "" {
 				// Unified CI automation: automatically project a check named after the automation.
@@ -696,6 +792,23 @@ func parseAutomation(name string, raw rawAutomation, defaults *Defaults, service
 			} else if t.Action.Bash.HasRunsOn() || t.Action.Bash.HasContainer() {
 				return t, fmt.Errorf("defaults.timeout (%s) exceeds bash max timeout (%s)", defaults.Timeout, maxTimeout)
 			}
+		}
+	} else if t.Action.Kind == ActionAgent {
+		t.Timeout = 20 * time.Minute
+		maxTimeout := MaxRunnerBashTimeout
+		if raw.Timeout != "" {
+			timeout, err := parseDuration(raw.Timeout)
+			if err != nil {
+				return t, fmt.Errorf("timeout: %v", err)
+			}
+			if timeout <= 0 || timeout > maxTimeout {
+				return t, fmt.Errorf("agent timeout must be between 1s and %s", maxTimeout)
+			}
+			t.Timeout = timeout
+			t.TimeoutExplicit = true
+		} else if defaults != nil && defaults.Timeout > 0 && defaults.Timeout <= maxTimeout {
+			t.Timeout = defaults.Timeout
+			t.TimeoutExplicit = true
 		}
 	} else {
 		t.Timeout = DefaultTimeout

@@ -314,6 +314,18 @@ type Slice struct {
 	// the first of them. ci_daemon_names are their names, in the same order.
 	CiDaemonIds   []string `protobuf:"bytes,13,rep,name=ci_daemon_ids,json=ciDaemonIds,proto3" json:"ci_daemon_ids,omitempty"`
 	CiDaemonNames []string `protobuf:"bytes,14,rep,name=ci_daemon_names,json=ciDaemonNames,proto3" json:"ci_daemon_names,omitempty"`
+	// merge_queue_mode: "off" (default) or "path_disjoint_auto_rebase".
+	MergeQueueMode string `protobuf:"bytes,15,opt,name=merge_queue_mode,json=mergeQueueMode,proto3" json:"merge_queue_mode,omitempty"`
+	// Estimated number of files and total content bytes in the slice at HEAD.
+	// Populated by ResolveSlice/GetSlice when available so clients like `gs init`
+	// can auto-select lazy vs eager checkout without extra round-trips.
+	EstimatedFileCount  *int64 `protobuf:"varint,16,opt,name=estimated_file_count,json=estimatedFileCount,proto3,oneof" json:"estimated_file_count,omitempty"`
+	EstimatedTotalBytes *int64 `protobuf:"varint,17,opt,name=estimated_total_bytes,json=estimatedTotalBytes,proto3,oneof" json:"estimated_total_bytes,omitempty"`
+	// Canonical target ref for this slice (e.g. "refs/accounts/<account>/main"
+	// or legacy "refs/global/main").
+	TargetRef string `protobuf:"bytes,18,opt,name=target_ref,json=targetRef,proto3" json:"target_ref,omitempty"`
+	// Current HEAD commit ID of target_ref when resolved by ResolveSlice/GetSlice.
+	HeadCommitId  string `protobuf:"bytes,19,opt,name=head_commit_id,json=headCommitId,proto3" json:"head_commit_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -444,6 +456,41 @@ func (x *Slice) GetCiDaemonNames() []string {
 		return x.CiDaemonNames
 	}
 	return nil
+}
+
+func (x *Slice) GetMergeQueueMode() string {
+	if x != nil {
+		return x.MergeQueueMode
+	}
+	return ""
+}
+
+func (x *Slice) GetEstimatedFileCount() int64 {
+	if x != nil && x.EstimatedFileCount != nil {
+		return *x.EstimatedFileCount
+	}
+	return 0
+}
+
+func (x *Slice) GetEstimatedTotalBytes() int64 {
+	if x != nil && x.EstimatedTotalBytes != nil {
+		return *x.EstimatedTotalBytes
+	}
+	return 0
+}
+
+func (x *Slice) GetTargetRef() string {
+	if x != nil {
+		return x.TargetRef
+	}
+	return ""
+}
+
+func (x *Slice) GetHeadCommitId() string {
+	if x != nil {
+		return x.HeadCommitId
+	}
+	return ""
 }
 
 type SliceDefinition struct {
@@ -1764,8 +1811,15 @@ type SliceGitMirror struct {
 	// have a linked GitHub identity for the mirror host instead of falling back
 	// to the shared slice mirror token.
 	RequireUserIdentity bool `protobuf:"varint,26,opt,name=require_user_identity,json=requireUserIdentity,proto3" json:"require_user_identity,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// A push failed with divergence. Comparison still validates both live tips.
+	Diverged bool `protobuf:"varint,27,opt,name=diverged,proto3" json:"diverged,omitempty"`
+	// When true, automatic pushes/pulls and inbox alerts are paused without
+	// removing the mirror configuration.
+	Paused bool `protobuf:"varint,28,opt,name=paused,proto3" json:"paused,omitempty"`
+	// True when the current failure category has been dismissed from the inbox.
+	AlertDismissed bool `protobuf:"varint,29,opt,name=alert_dismissed,json=alertDismissed,proto3" json:"alert_dismissed,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SliceGitMirror) Reset() {
@@ -1976,6 +2030,27 @@ func (x *SliceGitMirror) GetPrIdentity() string {
 func (x *SliceGitMirror) GetRequireUserIdentity() bool {
 	if x != nil {
 		return x.RequireUserIdentity
+	}
+	return false
+}
+
+func (x *SliceGitMirror) GetDiverged() bool {
+	if x != nil {
+		return x.Diverged
+	}
+	return false
+}
+
+func (x *SliceGitMirror) GetPaused() bool {
+	if x != nil {
+		return x.Paused
+	}
+	return false
+}
+
+func (x *SliceGitMirror) GetAlertDismissed() bool {
+	if x != nil {
+		return x.AlertDismissed
 	}
 	return false
 }
@@ -2392,6 +2467,306 @@ func (x *PushSliceGitMirrorRequest) GetSlice() *SliceRef {
 	return nil
 }
 
+type ReconcileSliceGitMirrorRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Slice *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
+	// Defaults to a read-only comparison. Applying pushes one reconciliation
+	// commit to the remote branch and requires an exact, still-current preview.
+	Apply     bool   `protobuf:"varint,2,opt,name=apply,proto3" json:"apply,omitempty"`
+	PreviewId string `protobuf:"bytes,3,opt,name=preview_id,json=previewId,proto3" json:"preview_id,omitempty"`
+	// Reconciliation mode when apply=true: "" or "marker" (default: append an
+	// empty marker commit when trees match) or "overwrite" (append a fast-forward
+	// commit updating remote files to match Gitslice when trees differ).
+	Mode          string `protobuf:"bytes,4,opt,name=mode,proto3" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReconcileSliceGitMirrorRequest) Reset() {
+	*x = ReconcileSliceGitMirrorRequest{}
+	mi := &file_proto_core_v1_slice_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconcileSliceGitMirrorRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconcileSliceGitMirrorRequest) ProtoMessage() {}
+
+func (x *ReconcileSliceGitMirrorRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_core_v1_slice_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconcileSliceGitMirrorRequest.ProtoReflect.Descriptor instead.
+func (*ReconcileSliceGitMirrorRequest) Descriptor() ([]byte, []int) {
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *ReconcileSliceGitMirrorRequest) GetSlice() *SliceRef {
+	if x != nil {
+		return x.Slice
+	}
+	return nil
+}
+
+func (x *ReconcileSliceGitMirrorRequest) GetApply() bool {
+	if x != nil {
+		return x.Apply
+	}
+	return false
+}
+
+func (x *ReconcileSliceGitMirrorRequest) GetPreviewId() string {
+	if x != nil {
+		return x.PreviewId
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorRequest) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+type ReconcileSliceGitMirrorResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RemoteHead    string                 `protobuf:"bytes,1,opt,name=remote_head,json=remoteHead,proto3" json:"remote_head,omitempty"`
+	NativeCommit  string                 `protobuf:"bytes,2,opt,name=native_commit,json=nativeCommit,proto3" json:"native_commit,omitempty"`
+	RemoteCommits int32                  `protobuf:"varint,3,opt,name=remote_commits,json=remoteCommits,proto3" json:"remote_commits,omitempty"`
+	TreesMatch    bool                   `protobuf:"varint,4,opt,name=trees_match,json=treesMatch,proto3" json:"trees_match,omitempty"`
+	// Returned only for a matching, actionable marker-commit preview.
+	PreviewId string `protobuf:"bytes,5,opt,name=preview_id,json=previewId,proto3" json:"preview_id,omitempty"`
+	// Set only after the remote accepts the reconciliation commit.
+	MarkerCommit string `protobuf:"bytes,6,opt,name=marker_commit,json=markerCommit,proto3" json:"marker_commit,omitempty"`
+	Url          string `protobuf:"bytes,7,opt,name=url,proto3" json:"url,omitempty"`
+	Branch       string `protobuf:"bytes,8,opt,name=branch,proto3" json:"branch,omitempty"`
+	// Comparison state: "diverged", "history_rewritten", "no_prior_push", or
+	// "already_syncable".
+	State string `protobuf:"bytes,9,opt,name=state,proto3" json:"state,omitempty"`
+	// Last successful mirror push commit recorded by Gitslice, if any.
+	LastPushedCommit string `protobuf:"bytes,10,opt,name=last_pushed_commit,json=lastPushedCommit,proto3" json:"last_pushed_commit,omitempty"`
+	// Returned for a diverged mirror whose files differ, enabling an explicit
+	// confirmed overwrite (apply=true, mode="overwrite", preview_id=overwrite_preview_id).
+	OverwritePreviewId string `protobuf:"bytes,11,opt,name=overwrite_preview_id,json=overwritePreviewId,proto3" json:"overwrite_preview_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *ReconcileSliceGitMirrorResponse) Reset() {
+	*x = ReconcileSliceGitMirrorResponse{}
+	mi := &file_proto_core_v1_slice_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconcileSliceGitMirrorResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconcileSliceGitMirrorResponse) ProtoMessage() {}
+
+func (x *ReconcileSliceGitMirrorResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_core_v1_slice_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconcileSliceGitMirrorResponse.ProtoReflect.Descriptor instead.
+func (*ReconcileSliceGitMirrorResponse) Descriptor() ([]byte, []int) {
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetRemoteHead() string {
+	if x != nil {
+		return x.RemoteHead
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetNativeCommit() string {
+	if x != nil {
+		return x.NativeCommit
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetRemoteCommits() int32 {
+	if x != nil {
+		return x.RemoteCommits
+	}
+	return 0
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetTreesMatch() bool {
+	if x != nil {
+		return x.TreesMatch
+	}
+	return false
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetPreviewId() string {
+	if x != nil {
+		return x.PreviewId
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetMarkerCommit() string {
+	if x != nil {
+		return x.MarkerCommit
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetUrl() string {
+	if x != nil {
+		return x.Url
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetBranch() string {
+	if x != nil {
+		return x.Branch
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetLastPushedCommit() string {
+	if x != nil {
+		return x.LastPushedCommit
+	}
+	return ""
+}
+
+func (x *ReconcileSliceGitMirrorResponse) GetOverwritePreviewId() string {
+	if x != nil {
+		return x.OverwritePreviewId
+	}
+	return ""
+}
+
+type SetSliceGitMirrorPausedRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Slice         *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
+	Paused        bool                   `protobuf:"varint,2,opt,name=paused,proto3" json:"paused,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetSliceGitMirrorPausedRequest) Reset() {
+	*x = SetSliceGitMirrorPausedRequest{}
+	mi := &file_proto_core_v1_slice_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetSliceGitMirrorPausedRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetSliceGitMirrorPausedRequest) ProtoMessage() {}
+
+func (x *SetSliceGitMirrorPausedRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_core_v1_slice_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetSliceGitMirrorPausedRequest.ProtoReflect.Descriptor instead.
+func (*SetSliceGitMirrorPausedRequest) Descriptor() ([]byte, []int) {
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *SetSliceGitMirrorPausedRequest) GetSlice() *SliceRef {
+	if x != nil {
+		return x.Slice
+	}
+	return nil
+}
+
+func (x *SetSliceGitMirrorPausedRequest) GetPaused() bool {
+	if x != nil {
+		return x.Paused
+	}
+	return false
+}
+
+type DismissSliceGitMirrorAlertRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Slice         *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DismissSliceGitMirrorAlertRequest) Reset() {
+	*x = DismissSliceGitMirrorAlertRequest{}
+	mi := &file_proto_core_v1_slice_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DismissSliceGitMirrorAlertRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DismissSliceGitMirrorAlertRequest) ProtoMessage() {}
+
+func (x *DismissSliceGitMirrorAlertRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_core_v1_slice_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DismissSliceGitMirrorAlertRequest.ProtoReflect.Descriptor instead.
+func (*DismissSliceGitMirrorAlertRequest) Descriptor() ([]byte, []int) {
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *DismissSliceGitMirrorAlertRequest) GetSlice() *SliceRef {
+	if x != nil {
+		return x.Slice
+	}
+	return nil
+}
+
 type SetSliceMergeOnSubmitRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Slice         *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
@@ -2402,7 +2777,7 @@ type SetSliceMergeOnSubmitRequest struct {
 
 func (x *SetSliceMergeOnSubmitRequest) Reset() {
 	*x = SetSliceMergeOnSubmitRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[31]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2414,7 +2789,7 @@ func (x *SetSliceMergeOnSubmitRequest) String() string {
 func (*SetSliceMergeOnSubmitRequest) ProtoMessage() {}
 
 func (x *SetSliceMergeOnSubmitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[31]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2427,7 +2802,7 @@ func (x *SetSliceMergeOnSubmitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSliceMergeOnSubmitRequest.ProtoReflect.Descriptor instead.
 func (*SetSliceMergeOnSubmitRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{31}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SetSliceMergeOnSubmitRequest) GetSlice() *SliceRef {
@@ -2444,6 +2819,59 @@ func (x *SetSliceMergeOnSubmitRequest) GetEnabled() bool {
 	return false
 }
 
+type SetSliceMergeQueueModeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Slice *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
+	// "off" or "path_disjoint_auto_rebase".
+	Mode          string `protobuf:"bytes,2,opt,name=mode,proto3" json:"mode,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetSliceMergeQueueModeRequest) Reset() {
+	*x = SetSliceMergeQueueModeRequest{}
+	mi := &file_proto_core_v1_slice_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetSliceMergeQueueModeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetSliceMergeQueueModeRequest) ProtoMessage() {}
+
+func (x *SetSliceMergeQueueModeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_core_v1_slice_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetSliceMergeQueueModeRequest.ProtoReflect.Descriptor instead.
+func (*SetSliceMergeQueueModeRequest) Descriptor() ([]byte, []int) {
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *SetSliceMergeQueueModeRequest) GetSlice() *SliceRef {
+	if x != nil {
+		return x.Slice
+	}
+	return nil
+}
+
+func (x *SetSliceMergeQueueModeRequest) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
 type SetSliceDescriptionRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Slice         *SliceRef              `protobuf:"bytes,1,opt,name=slice,proto3" json:"slice,omitempty"`
@@ -2454,7 +2882,7 @@ type SetSliceDescriptionRequest struct {
 
 func (x *SetSliceDescriptionRequest) Reset() {
 	*x = SetSliceDescriptionRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[32]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2466,7 +2894,7 @@ func (x *SetSliceDescriptionRequest) String() string {
 func (*SetSliceDescriptionRequest) ProtoMessage() {}
 
 func (x *SetSliceDescriptionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[32]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2479,7 +2907,7 @@ func (x *SetSliceDescriptionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSliceDescriptionRequest.ProtoReflect.Descriptor instead.
 func (*SetSliceDescriptionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{32}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *SetSliceDescriptionRequest) GetSlice() *SliceRef {
@@ -2517,7 +2945,7 @@ type SliceMember struct {
 
 func (x *SliceMember) Reset() {
 	*x = SliceMember{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[33]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2529,7 +2957,7 @@ func (x *SliceMember) String() string {
 func (*SliceMember) ProtoMessage() {}
 
 func (x *SliceMember) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[33]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2542,7 +2970,7 @@ func (x *SliceMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SliceMember.ProtoReflect.Descriptor instead.
 func (*SliceMember) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{33}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SliceMember) GetUsername() string {
@@ -2612,7 +3040,7 @@ type SliceGroupMember struct {
 
 func (x *SliceGroupMember) Reset() {
 	*x = SliceGroupMember{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[34]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2624,7 +3052,7 @@ func (x *SliceGroupMember) String() string {
 func (*SliceGroupMember) ProtoMessage() {}
 
 func (x *SliceGroupMember) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[34]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2637,7 +3065,7 @@ func (x *SliceGroupMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SliceGroupMember.ProtoReflect.Descriptor instead.
 func (*SliceGroupMember) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{34}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SliceGroupMember) GetGroupId() string {
@@ -2705,7 +3133,7 @@ type ListSliceMembersRequest struct {
 
 func (x *ListSliceMembersRequest) Reset() {
 	*x = ListSliceMembersRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[35]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2717,7 +3145,7 @@ func (x *ListSliceMembersRequest) String() string {
 func (*ListSliceMembersRequest) ProtoMessage() {}
 
 func (x *ListSliceMembersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[35]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2730,7 +3158,7 @@ func (x *ListSliceMembersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSliceMembersRequest.ProtoReflect.Descriptor instead.
 func (*ListSliceMembersRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{35}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ListSliceMembersRequest) GetSlice() *SliceRef {
@@ -2751,7 +3179,7 @@ type ListSliceMembersResponse struct {
 
 func (x *ListSliceMembersResponse) Reset() {
 	*x = ListSliceMembersResponse{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[36]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2763,7 +3191,7 @@ func (x *ListSliceMembersResponse) String() string {
 func (*ListSliceMembersResponse) ProtoMessage() {}
 
 func (x *ListSliceMembersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[36]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2776,7 +3204,7 @@ func (x *ListSliceMembersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSliceMembersResponse.ProtoReflect.Descriptor instead.
 func (*ListSliceMembersResponse) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{36}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ListSliceMembersResponse) GetSlice() *SliceRef {
@@ -2813,7 +3241,7 @@ type SetSliceMemberRequest struct {
 
 func (x *SetSliceMemberRequest) Reset() {
 	*x = SetSliceMemberRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[37]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2825,7 +3253,7 @@ func (x *SetSliceMemberRequest) String() string {
 func (*SetSliceMemberRequest) ProtoMessage() {}
 
 func (x *SetSliceMemberRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[37]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2838,7 +3266,7 @@ func (x *SetSliceMemberRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetSliceMemberRequest.ProtoReflect.Descriptor instead.
 func (*SetSliceMemberRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{37}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *SetSliceMemberRequest) GetSlice() *SliceRef {
@@ -2873,7 +3301,7 @@ type RemoveSliceMemberRequest struct {
 
 func (x *RemoveSliceMemberRequest) Reset() {
 	*x = RemoveSliceMemberRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[38]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2885,7 +3313,7 @@ func (x *RemoveSliceMemberRequest) String() string {
 func (*RemoveSliceMemberRequest) ProtoMessage() {}
 
 func (x *RemoveSliceMemberRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[38]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2898,7 +3326,7 @@ func (x *RemoveSliceMemberRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveSliceMemberRequest.ProtoReflect.Descriptor instead.
 func (*RemoveSliceMemberRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{38}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RemoveSliceMemberRequest) GetSlice() *SliceRef {
@@ -2923,7 +3351,7 @@ type ListSharedSlicesRequest struct {
 
 func (x *ListSharedSlicesRequest) Reset() {
 	*x = ListSharedSlicesRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[39]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2935,7 +3363,7 @@ func (x *ListSharedSlicesRequest) String() string {
 func (*ListSharedSlicesRequest) ProtoMessage() {}
 
 func (x *ListSharedSlicesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[39]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2948,7 +3376,7 @@ func (x *ListSharedSlicesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSharedSlicesRequest.ProtoReflect.Descriptor instead.
 func (*ListSharedSlicesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{39}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{44}
 }
 
 type SharedSlice struct {
@@ -2962,7 +3390,7 @@ type SharedSlice struct {
 
 func (x *SharedSlice) Reset() {
 	*x = SharedSlice{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[40]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2974,7 +3402,7 @@ func (x *SharedSlice) String() string {
 func (*SharedSlice) ProtoMessage() {}
 
 func (x *SharedSlice) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[40]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2987,7 +3415,7 @@ func (x *SharedSlice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SharedSlice.ProtoReflect.Descriptor instead.
 func (*SharedSlice) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{40}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *SharedSlice) GetSlice() *Slice {
@@ -3013,7 +3441,7 @@ type ListSharedSlicesResponse struct {
 
 func (x *ListSharedSlicesResponse) Reset() {
 	*x = ListSharedSlicesResponse{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[41]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3025,7 +3453,7 @@ func (x *ListSharedSlicesResponse) String() string {
 func (*ListSharedSlicesResponse) ProtoMessage() {}
 
 func (x *ListSharedSlicesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[41]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3038,7 +3466,7 @@ func (x *ListSharedSlicesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSharedSlicesResponse.ProtoReflect.Descriptor instead.
 func (*ListSharedSlicesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{41}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *ListSharedSlicesResponse) GetSlices() []*SharedSlice {
@@ -3057,7 +3485,7 @@ type GetAccountCIDaemonsRequest struct {
 
 func (x *GetAccountCIDaemonsRequest) Reset() {
 	*x = GetAccountCIDaemonsRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[42]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3069,7 +3497,7 @@ func (x *GetAccountCIDaemonsRequest) String() string {
 func (*GetAccountCIDaemonsRequest) ProtoMessage() {}
 
 func (x *GetAccountCIDaemonsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[42]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3082,7 +3510,7 @@ func (x *GetAccountCIDaemonsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAccountCIDaemonsRequest.ProtoReflect.Descriptor instead.
 func (*GetAccountCIDaemonsRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{42}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *GetAccountCIDaemonsRequest) GetAccount() string {
@@ -3106,7 +3534,7 @@ type SetAccountCIDaemonRequest struct {
 
 func (x *SetAccountCIDaemonRequest) Reset() {
 	*x = SetAccountCIDaemonRequest{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[43]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3118,7 +3546,7 @@ func (x *SetAccountCIDaemonRequest) String() string {
 func (*SetAccountCIDaemonRequest) ProtoMessage() {}
 
 func (x *SetAccountCIDaemonRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[43]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3131,7 +3559,7 @@ func (x *SetAccountCIDaemonRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAccountCIDaemonRequest.ProtoReflect.Descriptor instead.
 func (*SetAccountCIDaemonRequest) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{43}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *SetAccountCIDaemonRequest) GetAccount() string {
@@ -3173,7 +3601,7 @@ type AccountCIDaemonsResponse struct {
 
 func (x *AccountCIDaemonsResponse) Reset() {
 	*x = AccountCIDaemonsResponse{}
-	mi := &file_proto_core_v1_slice_proto_msgTypes[44]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3185,7 +3613,7 @@ func (x *AccountCIDaemonsResponse) String() string {
 func (*AccountCIDaemonsResponse) ProtoMessage() {}
 
 func (x *AccountCIDaemonsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_core_v1_slice_proto_msgTypes[44]
+	mi := &file_proto_core_v1_slice_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3198,7 +3626,7 @@ func (x *AccountCIDaemonsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AccountCIDaemonsResponse.ProtoReflect.Descriptor instead.
 func (*AccountCIDaemonsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{44}
+	return file_proto_core_v1_slice_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *AccountCIDaemonsResponse) GetAccount() string {
@@ -3246,7 +3674,7 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\x0fListTagsRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\"=\n" +
 	"\x10ListTagsResponse\x12)\n" +
-	"\x04tags\x18\x01 \x03(\v2\x15.gitslice.core.v1.TagR\x04tags\"\x97\x04\n" +
+	"\x04tags\x18\x01 \x03(\v2\x15.gitslice.core.v1.TagR\x04tags\"\xa9\x06\n" +
 	"\x05Slice\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12,\n" +
 	"\x03ref\x18\x02 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x03ref\x12A\n" +
@@ -3266,7 +3694,15 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"created_at\x18\v \x01(\tR\tcreatedAt\x12(\n" +
 	"\x10last_activity_at\x18\f \x01(\tR\x0elastActivityAt\x12\"\n" +
 	"\rci_daemon_ids\x18\r \x03(\tR\vciDaemonIds\x12&\n" +
-	"\x0fci_daemon_names\x18\x0e \x03(\tR\rciDaemonNames\"\xab\x02\n" +
+	"\x0fci_daemon_names\x18\x0e \x03(\tR\rciDaemonNames\x12(\n" +
+	"\x10merge_queue_mode\x18\x0f \x01(\tR\x0emergeQueueMode\x125\n" +
+	"\x14estimated_file_count\x18\x10 \x01(\x03H\x00R\x12estimatedFileCount\x88\x01\x01\x127\n" +
+	"\x15estimated_total_bytes\x18\x11 \x01(\x03H\x01R\x13estimatedTotalBytes\x88\x01\x01\x12\x1d\n" +
+	"\n" +
+	"target_ref\x18\x12 \x01(\tR\ttargetRef\x12$\n" +
+	"\x0ehead_commit_id\x18\x13 \x01(\tR\fheadCommitIdB\x17\n" +
+	"\x15_estimated_file_countB\x18\n" +
+	"\x16_estimated_total_bytes\"\xab\x02\n" +
 	"\x0fSliceDefinition\x12\x19\n" +
 	"\bslice_id\x18\x01 \x01(\tR\asliceId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\x03R\aversion\x12%\n" +
@@ -3364,7 +3800,7 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\bnew_name\x18\x02 \x01(\tR\anewName\"g\n" +
 	"\x17SetSliceArchivedRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x1a\n" +
-	"\barchived\x18\x02 \x01(\bR\barchived\"\x83\b\n" +
+	"\barchived\x18\x02 \x01(\bR\barchived\"\xe0\b\n" +
 	"\x0eSliceGitMirror\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n" +
@@ -3396,7 +3832,10 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\x12open_pull_requests\x18\x18 \x01(\bR\x10openPullRequests\x12\x1f\n" +
 	"\vpr_identity\x18\x19 \x01(\tR\n" +
 	"prIdentity\x122\n" +
-	"\x15require_user_identity\x18\x1a \x01(\bR\x13requireUserIdentity\"\xa8\x03\n" +
+	"\x15require_user_identity\x18\x1a \x01(\bR\x13requireUserIdentity\x12\x1a\n" +
+	"\bdiverged\x18\x1b \x01(\bR\bdiverged\x12\x16\n" +
+	"\x06paused\x18\x1c \x01(\bR\x06paused\x12'\n" +
+	"\x0falert_dismissed\x18\x1d \x01(\bR\x0ealertDismissed\"\xa8\x03\n" +
 	"\x1dSliceGitMirrorChangesetStatus\x12!\n" +
 	"\fchangeset_id\x18\x01 \x01(\tR\vchangesetId\x12\x16\n" +
 	"\x06action\x18\x02 \x01(\tR\x06action\x12\x10\n" +
@@ -3436,10 +3875,40 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\x1bDeleteSliceGitMirrorRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\"M\n" +
 	"\x19PushSliceGitMirrorRequest\x120\n" +
+	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\"\x9b\x01\n" +
+	"\x1eReconcileSliceGitMirrorRequest\x120\n" +
+	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x14\n" +
+	"\x05apply\x18\x02 \x01(\bR\x05apply\x12\x1d\n" +
+	"\n" +
+	"preview_id\x18\x03 \x01(\tR\tpreviewId\x12\x12\n" +
+	"\x04mode\x18\x04 \x01(\tR\x04mode\"\x93\x03\n" +
+	"\x1fReconcileSliceGitMirrorResponse\x12\x1f\n" +
+	"\vremote_head\x18\x01 \x01(\tR\n" +
+	"remoteHead\x12#\n" +
+	"\rnative_commit\x18\x02 \x01(\tR\fnativeCommit\x12%\n" +
+	"\x0eremote_commits\x18\x03 \x01(\x05R\rremoteCommits\x12\x1f\n" +
+	"\vtrees_match\x18\x04 \x01(\bR\n" +
+	"treesMatch\x12\x1d\n" +
+	"\n" +
+	"preview_id\x18\x05 \x01(\tR\tpreviewId\x12#\n" +
+	"\rmarker_commit\x18\x06 \x01(\tR\fmarkerCommit\x12\x10\n" +
+	"\x03url\x18\a \x01(\tR\x03url\x12\x16\n" +
+	"\x06branch\x18\b \x01(\tR\x06branch\x12\x14\n" +
+	"\x05state\x18\t \x01(\tR\x05state\x12,\n" +
+	"\x12last_pushed_commit\x18\n" +
+	" \x01(\tR\x10lastPushedCommit\x120\n" +
+	"\x14overwrite_preview_id\x18\v \x01(\tR\x12overwritePreviewId\"j\n" +
+	"\x1eSetSliceGitMirrorPausedRequest\x120\n" +
+	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x16\n" +
+	"\x06paused\x18\x02 \x01(\bR\x06paused\"U\n" +
+	"!DismissSliceGitMirrorAlertRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\"j\n" +
 	"\x1cSetSliceMergeOnSubmitRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x18\n" +
-	"\aenabled\x18\x02 \x01(\bR\aenabled\"p\n" +
+	"\aenabled\x18\x02 \x01(\bR\aenabled\"e\n" +
+	"\x1dSetSliceMergeQueueModeRequest\x120\n" +
+	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12\x12\n" +
+	"\x04mode\x18\x02 \x01(\tR\x04mode\"p\n" +
 	"\x1aSetSliceDescriptionRequest\x120\n" +
 	"\x05slice\x18\x01 \x01(\v2\x1a.gitslice.core.v1.SliceRefR\x05slice\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\"\xcd\x01\n" +
@@ -3493,7 +3962,7 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\aaccount\x18\x01 \x01(\tR\aaccount\x12\x1d\n" +
 	"\n" +
 	"daemon_ids\x18\x02 \x03(\tR\tdaemonIds\x12!\n" +
-	"\fdaemon_names\x18\x03 \x03(\tR\vdaemonNames2\x89\x14\n" +
+	"\fdaemon_names\x18\x03 \x03(\tR\vdaemonNames2\xd1\x17\n" +
 	"\fSliceService\x12L\n" +
 	"\vCreateSlice\x12$.gitslice.core.v1.CreateSliceRequest\x1a\x17.gitslice.core.v1.Slice\x12N\n" +
 	"\fResolveSlice\x12%.gitslice.core.v1.ResolveSliceRequest\x1a\x17.gitslice.core.v1.Slice\x12F\n" +
@@ -3512,11 +3981,15 @@ const file_proto_core_v1_slice_proto_rawDesc = "" +
 	"\vRenameSlice\x12$.gitslice.core.v1.RenameSliceRequest\x1a\x17.gitslice.core.v1.Slice\x12V\n" +
 	"\x10SetSliceArchived\x12).gitslice.core.v1.SetSliceArchivedRequest\x1a\x17.gitslice.core.v1.Slice\x12\\\n" +
 	"\x13SetSliceDescription\x12,.gitslice.core.v1.SetSliceDescriptionRequest\x1a\x17.gitslice.core.v1.Slice\x12`\n" +
-	"\x15SetSliceMergeOnSubmit\x12..gitslice.core.v1.SetSliceMergeOnSubmitRequest\x1a\x17.gitslice.core.v1.Slice\x12a\n" +
+	"\x15SetSliceMergeOnSubmit\x12..gitslice.core.v1.SetSliceMergeOnSubmitRequest\x1a\x17.gitslice.core.v1.Slice\x12b\n" +
+	"\x16SetSliceMergeQueueMode\x12/.gitslice.core.v1.SetSliceMergeQueueModeRequest\x1a\x17.gitslice.core.v1.Slice\x12a\n" +
 	"\x11GetSliceGitMirror\x12*.gitslice.core.v1.GetSliceGitMirrorRequest\x1a .gitslice.core.v1.SliceGitMirror\x12a\n" +
 	"\x11SetSliceGitMirror\x12*.gitslice.core.v1.SetSliceGitMirrorRequest\x1a .gitslice.core.v1.SliceGitMirror\x12^\n" +
 	"\x14DeleteSliceGitMirror\x12-.gitslice.core.v1.DeleteSliceGitMirrorRequest\x1a\x17.gitslice.core.v1.Empty\x12c\n" +
-	"\x12PushSliceGitMirror\x12+.gitslice.core.v1.PushSliceGitMirrorRequest\x1a .gitslice.core.v1.SliceGitMirror\x12F\n" +
+	"\x12PushSliceGitMirror\x12+.gitslice.core.v1.PushSliceGitMirrorRequest\x1a .gitslice.core.v1.SliceGitMirror\x12~\n" +
+	"\x17ReconcileSliceGitMirror\x120.gitslice.core.v1.ReconcileSliceGitMirrorRequest\x1a1.gitslice.core.v1.ReconcileSliceGitMirrorResponse\x12m\n" +
+	"\x17SetSliceGitMirrorPaused\x120.gitslice.core.v1.SetSliceGitMirrorPausedRequest\x1a .gitslice.core.v1.SliceGitMirror\x12s\n" +
+	"\x1aDismissSliceGitMirrorAlert\x123.gitslice.core.v1.DismissSliceGitMirrorAlertRequest\x1a .gitslice.core.v1.SliceGitMirror\x12F\n" +
 	"\tCreateTag\x12\".gitslice.core.v1.CreateTagRequest\x1a\x15.gitslice.core.v1.Tag\x12Q\n" +
 	"\bListTags\x12!.gitslice.core.v1.ListTagsRequest\x1a\".gitslice.core.v1.ListTagsResponse\x12i\n" +
 	"\x10ListSliceMembers\x12).gitslice.core.v1.ListSliceMembersRequest\x1a*.gitslice.core.v1.ListSliceMembersResponse\x12X\n" +
@@ -3536,7 +4009,7 @@ func file_proto_core_v1_slice_proto_rawDescGZIP() []byte {
 	return file_proto_core_v1_slice_proto_rawDescData
 }
 
-var file_proto_core_v1_slice_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
+var file_proto_core_v1_slice_proto_msgTypes = make([]protoimpl.MessageInfo, 50)
 var file_proto_core_v1_slice_proto_goTypes = []any{
 	(*Tag)(nil),                                 // 0: gitslice.core.v1.Tag
 	(*CreateTagRequest)(nil),                    // 1: gitslice.core.v1.CreateTagRequest
@@ -3569,120 +4042,137 @@ var file_proto_core_v1_slice_proto_goTypes = []any{
 	(*SetSliceGitMirrorRequest)(nil),            // 28: gitslice.core.v1.SetSliceGitMirrorRequest
 	(*DeleteSliceGitMirrorRequest)(nil),         // 29: gitslice.core.v1.DeleteSliceGitMirrorRequest
 	(*PushSliceGitMirrorRequest)(nil),           // 30: gitslice.core.v1.PushSliceGitMirrorRequest
-	(*SetSliceMergeOnSubmitRequest)(nil),        // 31: gitslice.core.v1.SetSliceMergeOnSubmitRequest
-	(*SetSliceDescriptionRequest)(nil),          // 32: gitslice.core.v1.SetSliceDescriptionRequest
-	(*SliceMember)(nil),                         // 33: gitslice.core.v1.SliceMember
-	(*SliceGroupMember)(nil),                    // 34: gitslice.core.v1.SliceGroupMember
-	(*ListSliceMembersRequest)(nil),             // 35: gitslice.core.v1.ListSliceMembersRequest
-	(*ListSliceMembersResponse)(nil),            // 36: gitslice.core.v1.ListSliceMembersResponse
-	(*SetSliceMemberRequest)(nil),               // 37: gitslice.core.v1.SetSliceMemberRequest
-	(*RemoveSliceMemberRequest)(nil),            // 38: gitslice.core.v1.RemoveSliceMemberRequest
-	(*ListSharedSlicesRequest)(nil),             // 39: gitslice.core.v1.ListSharedSlicesRequest
-	(*SharedSlice)(nil),                         // 40: gitslice.core.v1.SharedSlice
-	(*ListSharedSlicesResponse)(nil),            // 41: gitslice.core.v1.ListSharedSlicesResponse
-	(*GetAccountCIDaemonsRequest)(nil),          // 42: gitslice.core.v1.GetAccountCIDaemonsRequest
-	(*SetAccountCIDaemonRequest)(nil),           // 43: gitslice.core.v1.SetAccountCIDaemonRequest
-	(*AccountCIDaemonsResponse)(nil),            // 44: gitslice.core.v1.AccountCIDaemonsResponse
-	(*SliceRef)(nil),                            // 45: gitslice.core.v1.SliceRef
-	(*ActorAttribution)(nil),                    // 46: gitslice.core.v1.ActorAttribution
-	(*Empty)(nil),                               // 47: gitslice.core.v1.Empty
+	(*ReconcileSliceGitMirrorRequest)(nil),      // 31: gitslice.core.v1.ReconcileSliceGitMirrorRequest
+	(*ReconcileSliceGitMirrorResponse)(nil),     // 32: gitslice.core.v1.ReconcileSliceGitMirrorResponse
+	(*SetSliceGitMirrorPausedRequest)(nil),      // 33: gitslice.core.v1.SetSliceGitMirrorPausedRequest
+	(*DismissSliceGitMirrorAlertRequest)(nil),   // 34: gitslice.core.v1.DismissSliceGitMirrorAlertRequest
+	(*SetSliceMergeOnSubmitRequest)(nil),        // 35: gitslice.core.v1.SetSliceMergeOnSubmitRequest
+	(*SetSliceMergeQueueModeRequest)(nil),       // 36: gitslice.core.v1.SetSliceMergeQueueModeRequest
+	(*SetSliceDescriptionRequest)(nil),          // 37: gitslice.core.v1.SetSliceDescriptionRequest
+	(*SliceMember)(nil),                         // 38: gitslice.core.v1.SliceMember
+	(*SliceGroupMember)(nil),                    // 39: gitslice.core.v1.SliceGroupMember
+	(*ListSliceMembersRequest)(nil),             // 40: gitslice.core.v1.ListSliceMembersRequest
+	(*ListSliceMembersResponse)(nil),            // 41: gitslice.core.v1.ListSliceMembersResponse
+	(*SetSliceMemberRequest)(nil),               // 42: gitslice.core.v1.SetSliceMemberRequest
+	(*RemoveSliceMemberRequest)(nil),            // 43: gitslice.core.v1.RemoveSliceMemberRequest
+	(*ListSharedSlicesRequest)(nil),             // 44: gitslice.core.v1.ListSharedSlicesRequest
+	(*SharedSlice)(nil),                         // 45: gitslice.core.v1.SharedSlice
+	(*ListSharedSlicesResponse)(nil),            // 46: gitslice.core.v1.ListSharedSlicesResponse
+	(*GetAccountCIDaemonsRequest)(nil),          // 47: gitslice.core.v1.GetAccountCIDaemonsRequest
+	(*SetAccountCIDaemonRequest)(nil),           // 48: gitslice.core.v1.SetAccountCIDaemonRequest
+	(*AccountCIDaemonsResponse)(nil),            // 49: gitslice.core.v1.AccountCIDaemonsResponse
+	(*SliceRef)(nil),                            // 50: gitslice.core.v1.SliceRef
+	(*ActorAttribution)(nil),                    // 51: gitslice.core.v1.ActorAttribution
+	(*Empty)(nil),                               // 52: gitslice.core.v1.Empty
 }
 var file_proto_core_v1_slice_proto_depIdxs = []int32{
-	45, // 0: gitslice.core.v1.Tag.slice:type_name -> gitslice.core.v1.SliceRef
-	46, // 1: gitslice.core.v1.Tag.attribution:type_name -> gitslice.core.v1.ActorAttribution
-	45, // 2: gitslice.core.v1.CreateTagRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 3: gitslice.core.v1.ListTagsRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 0: gitslice.core.v1.Tag.slice:type_name -> gitslice.core.v1.SliceRef
+	51, // 1: gitslice.core.v1.Tag.attribution:type_name -> gitslice.core.v1.ActorAttribution
+	50, // 2: gitslice.core.v1.CreateTagRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 3: gitslice.core.v1.ListTagsRequest.slice:type_name -> gitslice.core.v1.SliceRef
 	0,  // 4: gitslice.core.v1.ListTagsResponse.tags:type_name -> gitslice.core.v1.Tag
-	45, // 5: gitslice.core.v1.Slice.ref:type_name -> gitslice.core.v1.SliceRef
+	50, // 5: gitslice.core.v1.Slice.ref:type_name -> gitslice.core.v1.SliceRef
 	5,  // 6: gitslice.core.v1.Slice.definition:type_name -> gitslice.core.v1.SliceDefinition
-	45, // 7: gitslice.core.v1.CreateSliceRequest.ref:type_name -> gitslice.core.v1.SliceRef
-	45, // 8: gitslice.core.v1.ResolveSliceRequest.ref:type_name -> gitslice.core.v1.SliceRef
+	50, // 7: gitslice.core.v1.CreateSliceRequest.ref:type_name -> gitslice.core.v1.SliceRef
+	50, // 8: gitslice.core.v1.ResolveSliceRequest.ref:type_name -> gitslice.core.v1.SliceRef
 	4,  // 9: gitslice.core.v1.ListSlicesResponse.slices:type_name -> gitslice.core.v1.Slice
 	6,  // 10: gitslice.core.v1.ListSliceDefinitionVersionsResponse.versions:type_name -> gitslice.core.v1.SliceDefinitionVersion
 	5,  // 11: gitslice.core.v1.UpdateSliceDefinitionRequest.definition:type_name -> gitslice.core.v1.SliceDefinition
-	45, // 12: gitslice.core.v1.SetSliceCIDaemonRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 13: gitslice.core.v1.SetSliceSecretRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 14: gitslice.core.v1.DeleteSliceSecretRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 15: gitslice.core.v1.ListSliceSecretsRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 12: gitslice.core.v1.SetSliceCIDaemonRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 13: gitslice.core.v1.SetSliceSecretRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 14: gitslice.core.v1.DeleteSliceSecretRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 15: gitslice.core.v1.ListSliceSecretsRequest.slice:type_name -> gitslice.core.v1.SliceRef
 	20, // 16: gitslice.core.v1.ListSliceSecretsResponse.secrets:type_name -> gitslice.core.v1.SliceSecret
-	45, // 17: gitslice.core.v1.SliceSecret.shared_with:type_name -> gitslice.core.v1.SliceRef
-	45, // 18: gitslice.core.v1.RenameSliceRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 19: gitslice.core.v1.SetSliceArchivedRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 20: gitslice.core.v1.SliceGitMirror.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 17: gitslice.core.v1.SliceSecret.shared_with:type_name -> gitslice.core.v1.SliceRef
+	50, // 18: gitslice.core.v1.RenameSliceRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 19: gitslice.core.v1.SetSliceArchivedRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 20: gitslice.core.v1.SliceGitMirror.slice:type_name -> gitslice.core.v1.SliceRef
 	26, // 21: gitslice.core.v1.SliceGitMirror.changeset_mirrors:type_name -> gitslice.core.v1.SliceGitMirrorChangesetStatus
-	45, // 22: gitslice.core.v1.GetSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 23: gitslice.core.v1.SetSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 24: gitslice.core.v1.DeleteSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 25: gitslice.core.v1.PushSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 26: gitslice.core.v1.SetSliceMergeOnSubmitRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 27: gitslice.core.v1.SetSliceDescriptionRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 28: gitslice.core.v1.ListSliceMembersRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 29: gitslice.core.v1.ListSliceMembersResponse.slice:type_name -> gitslice.core.v1.SliceRef
-	33, // 30: gitslice.core.v1.ListSliceMembersResponse.members:type_name -> gitslice.core.v1.SliceMember
-	34, // 31: gitslice.core.v1.ListSliceMembersResponse.group_members:type_name -> gitslice.core.v1.SliceGroupMember
-	45, // 32: gitslice.core.v1.SetSliceMemberRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	45, // 33: gitslice.core.v1.RemoveSliceMemberRequest.slice:type_name -> gitslice.core.v1.SliceRef
-	4,  // 34: gitslice.core.v1.SharedSlice.slice:type_name -> gitslice.core.v1.Slice
-	40, // 35: gitslice.core.v1.ListSharedSlicesResponse.slices:type_name -> gitslice.core.v1.SharedSlice
-	7,  // 36: gitslice.core.v1.SliceService.CreateSlice:input_type -> gitslice.core.v1.CreateSliceRequest
-	8,  // 37: gitslice.core.v1.SliceService.ResolveSlice:input_type -> gitslice.core.v1.ResolveSliceRequest
-	9,  // 38: gitslice.core.v1.SliceService.GetSlice:input_type -> gitslice.core.v1.GetSliceRequest
-	10, // 39: gitslice.core.v1.SliceService.ListSlices:input_type -> gitslice.core.v1.ListSlicesRequest
-	12, // 40: gitslice.core.v1.SliceService.ListSliceDefinitionVersions:input_type -> gitslice.core.v1.ListSliceDefinitionVersionsRequest
-	14, // 41: gitslice.core.v1.SliceService.UpdateSliceDefinition:input_type -> gitslice.core.v1.UpdateSliceDefinitionRequest
-	15, // 42: gitslice.core.v1.SliceService.SetSliceCIDaemon:input_type -> gitslice.core.v1.SetSliceCIDaemonRequest
-	42, // 43: gitslice.core.v1.SliceService.GetAccountCIDaemons:input_type -> gitslice.core.v1.GetAccountCIDaemonsRequest
-	43, // 44: gitslice.core.v1.SliceService.SetAccountCIDaemon:input_type -> gitslice.core.v1.SetAccountCIDaemonRequest
-	16, // 45: gitslice.core.v1.SliceService.SetSliceSecret:input_type -> gitslice.core.v1.SetSliceSecretRequest
-	17, // 46: gitslice.core.v1.SliceService.DeleteSliceSecret:input_type -> gitslice.core.v1.DeleteSliceSecretRequest
-	18, // 47: gitslice.core.v1.SliceService.ListSliceSecrets:input_type -> gitslice.core.v1.ListSliceSecretsRequest
-	21, // 48: gitslice.core.v1.SliceService.DeleteSlice:input_type -> gitslice.core.v1.DeleteSliceRequest
-	23, // 49: gitslice.core.v1.SliceService.RenameSlice:input_type -> gitslice.core.v1.RenameSliceRequest
-	24, // 50: gitslice.core.v1.SliceService.SetSliceArchived:input_type -> gitslice.core.v1.SetSliceArchivedRequest
-	32, // 51: gitslice.core.v1.SliceService.SetSliceDescription:input_type -> gitslice.core.v1.SetSliceDescriptionRequest
-	31, // 52: gitslice.core.v1.SliceService.SetSliceMergeOnSubmit:input_type -> gitslice.core.v1.SetSliceMergeOnSubmitRequest
-	27, // 53: gitslice.core.v1.SliceService.GetSliceGitMirror:input_type -> gitslice.core.v1.GetSliceGitMirrorRequest
-	28, // 54: gitslice.core.v1.SliceService.SetSliceGitMirror:input_type -> gitslice.core.v1.SetSliceGitMirrorRequest
-	29, // 55: gitslice.core.v1.SliceService.DeleteSliceGitMirror:input_type -> gitslice.core.v1.DeleteSliceGitMirrorRequest
-	30, // 56: gitslice.core.v1.SliceService.PushSliceGitMirror:input_type -> gitslice.core.v1.PushSliceGitMirrorRequest
-	1,  // 57: gitslice.core.v1.SliceService.CreateTag:input_type -> gitslice.core.v1.CreateTagRequest
-	2,  // 58: gitslice.core.v1.SliceService.ListTags:input_type -> gitslice.core.v1.ListTagsRequest
-	35, // 59: gitslice.core.v1.SliceService.ListSliceMembers:input_type -> gitslice.core.v1.ListSliceMembersRequest
-	37, // 60: gitslice.core.v1.SliceService.SetSliceMember:input_type -> gitslice.core.v1.SetSliceMemberRequest
-	38, // 61: gitslice.core.v1.SliceService.RemoveSliceMember:input_type -> gitslice.core.v1.RemoveSliceMemberRequest
-	39, // 62: gitslice.core.v1.SliceService.ListSharedSlices:input_type -> gitslice.core.v1.ListSharedSlicesRequest
-	4,  // 63: gitslice.core.v1.SliceService.CreateSlice:output_type -> gitslice.core.v1.Slice
-	4,  // 64: gitslice.core.v1.SliceService.ResolveSlice:output_type -> gitslice.core.v1.Slice
-	4,  // 65: gitslice.core.v1.SliceService.GetSlice:output_type -> gitslice.core.v1.Slice
-	11, // 66: gitslice.core.v1.SliceService.ListSlices:output_type -> gitslice.core.v1.ListSlicesResponse
-	13, // 67: gitslice.core.v1.SliceService.ListSliceDefinitionVersions:output_type -> gitslice.core.v1.ListSliceDefinitionVersionsResponse
-	5,  // 68: gitslice.core.v1.SliceService.UpdateSliceDefinition:output_type -> gitslice.core.v1.SliceDefinition
-	4,  // 69: gitslice.core.v1.SliceService.SetSliceCIDaemon:output_type -> gitslice.core.v1.Slice
-	44, // 70: gitslice.core.v1.SliceService.GetAccountCIDaemons:output_type -> gitslice.core.v1.AccountCIDaemonsResponse
-	44, // 71: gitslice.core.v1.SliceService.SetAccountCIDaemon:output_type -> gitslice.core.v1.AccountCIDaemonsResponse
-	47, // 72: gitslice.core.v1.SliceService.SetSliceSecret:output_type -> gitslice.core.v1.Empty
-	47, // 73: gitslice.core.v1.SliceService.DeleteSliceSecret:output_type -> gitslice.core.v1.Empty
-	19, // 74: gitslice.core.v1.SliceService.ListSliceSecrets:output_type -> gitslice.core.v1.ListSliceSecretsResponse
-	22, // 75: gitslice.core.v1.SliceService.DeleteSlice:output_type -> gitslice.core.v1.DeleteSliceResponse
-	4,  // 76: gitslice.core.v1.SliceService.RenameSlice:output_type -> gitslice.core.v1.Slice
-	4,  // 77: gitslice.core.v1.SliceService.SetSliceArchived:output_type -> gitslice.core.v1.Slice
-	4,  // 78: gitslice.core.v1.SliceService.SetSliceDescription:output_type -> gitslice.core.v1.Slice
-	4,  // 79: gitslice.core.v1.SliceService.SetSliceMergeOnSubmit:output_type -> gitslice.core.v1.Slice
-	25, // 80: gitslice.core.v1.SliceService.GetSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
-	25, // 81: gitslice.core.v1.SliceService.SetSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
-	47, // 82: gitslice.core.v1.SliceService.DeleteSliceGitMirror:output_type -> gitslice.core.v1.Empty
-	25, // 83: gitslice.core.v1.SliceService.PushSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
-	0,  // 84: gitslice.core.v1.SliceService.CreateTag:output_type -> gitslice.core.v1.Tag
-	3,  // 85: gitslice.core.v1.SliceService.ListTags:output_type -> gitslice.core.v1.ListTagsResponse
-	36, // 86: gitslice.core.v1.SliceService.ListSliceMembers:output_type -> gitslice.core.v1.ListSliceMembersResponse
-	33, // 87: gitslice.core.v1.SliceService.SetSliceMember:output_type -> gitslice.core.v1.SliceMember
-	47, // 88: gitslice.core.v1.SliceService.RemoveSliceMember:output_type -> gitslice.core.v1.Empty
-	41, // 89: gitslice.core.v1.SliceService.ListSharedSlices:output_type -> gitslice.core.v1.ListSharedSlicesResponse
-	63, // [63:90] is the sub-list for method output_type
-	36, // [36:63] is the sub-list for method input_type
-	36, // [36:36] is the sub-list for extension type_name
-	36, // [36:36] is the sub-list for extension extendee
-	0,  // [0:36] is the sub-list for field type_name
+	50, // 22: gitslice.core.v1.GetSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 23: gitslice.core.v1.SetSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 24: gitslice.core.v1.DeleteSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 25: gitslice.core.v1.PushSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 26: gitslice.core.v1.ReconcileSliceGitMirrorRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 27: gitslice.core.v1.SetSliceGitMirrorPausedRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 28: gitslice.core.v1.DismissSliceGitMirrorAlertRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 29: gitslice.core.v1.SetSliceMergeOnSubmitRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 30: gitslice.core.v1.SetSliceMergeQueueModeRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 31: gitslice.core.v1.SetSliceDescriptionRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 32: gitslice.core.v1.ListSliceMembersRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 33: gitslice.core.v1.ListSliceMembersResponse.slice:type_name -> gitslice.core.v1.SliceRef
+	38, // 34: gitslice.core.v1.ListSliceMembersResponse.members:type_name -> gitslice.core.v1.SliceMember
+	39, // 35: gitslice.core.v1.ListSliceMembersResponse.group_members:type_name -> gitslice.core.v1.SliceGroupMember
+	50, // 36: gitslice.core.v1.SetSliceMemberRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	50, // 37: gitslice.core.v1.RemoveSliceMemberRequest.slice:type_name -> gitslice.core.v1.SliceRef
+	4,  // 38: gitslice.core.v1.SharedSlice.slice:type_name -> gitslice.core.v1.Slice
+	45, // 39: gitslice.core.v1.ListSharedSlicesResponse.slices:type_name -> gitslice.core.v1.SharedSlice
+	7,  // 40: gitslice.core.v1.SliceService.CreateSlice:input_type -> gitslice.core.v1.CreateSliceRequest
+	8,  // 41: gitslice.core.v1.SliceService.ResolveSlice:input_type -> gitslice.core.v1.ResolveSliceRequest
+	9,  // 42: gitslice.core.v1.SliceService.GetSlice:input_type -> gitslice.core.v1.GetSliceRequest
+	10, // 43: gitslice.core.v1.SliceService.ListSlices:input_type -> gitslice.core.v1.ListSlicesRequest
+	12, // 44: gitslice.core.v1.SliceService.ListSliceDefinitionVersions:input_type -> gitslice.core.v1.ListSliceDefinitionVersionsRequest
+	14, // 45: gitslice.core.v1.SliceService.UpdateSliceDefinition:input_type -> gitslice.core.v1.UpdateSliceDefinitionRequest
+	15, // 46: gitslice.core.v1.SliceService.SetSliceCIDaemon:input_type -> gitslice.core.v1.SetSliceCIDaemonRequest
+	47, // 47: gitslice.core.v1.SliceService.GetAccountCIDaemons:input_type -> gitslice.core.v1.GetAccountCIDaemonsRequest
+	48, // 48: gitslice.core.v1.SliceService.SetAccountCIDaemon:input_type -> gitslice.core.v1.SetAccountCIDaemonRequest
+	16, // 49: gitslice.core.v1.SliceService.SetSliceSecret:input_type -> gitslice.core.v1.SetSliceSecretRequest
+	17, // 50: gitslice.core.v1.SliceService.DeleteSliceSecret:input_type -> gitslice.core.v1.DeleteSliceSecretRequest
+	18, // 51: gitslice.core.v1.SliceService.ListSliceSecrets:input_type -> gitslice.core.v1.ListSliceSecretsRequest
+	21, // 52: gitslice.core.v1.SliceService.DeleteSlice:input_type -> gitslice.core.v1.DeleteSliceRequest
+	23, // 53: gitslice.core.v1.SliceService.RenameSlice:input_type -> gitslice.core.v1.RenameSliceRequest
+	24, // 54: gitslice.core.v1.SliceService.SetSliceArchived:input_type -> gitslice.core.v1.SetSliceArchivedRequest
+	37, // 55: gitslice.core.v1.SliceService.SetSliceDescription:input_type -> gitslice.core.v1.SetSliceDescriptionRequest
+	35, // 56: gitslice.core.v1.SliceService.SetSliceMergeOnSubmit:input_type -> gitslice.core.v1.SetSliceMergeOnSubmitRequest
+	36, // 57: gitslice.core.v1.SliceService.SetSliceMergeQueueMode:input_type -> gitslice.core.v1.SetSliceMergeQueueModeRequest
+	27, // 58: gitslice.core.v1.SliceService.GetSliceGitMirror:input_type -> gitslice.core.v1.GetSliceGitMirrorRequest
+	28, // 59: gitslice.core.v1.SliceService.SetSliceGitMirror:input_type -> gitslice.core.v1.SetSliceGitMirrorRequest
+	29, // 60: gitslice.core.v1.SliceService.DeleteSliceGitMirror:input_type -> gitslice.core.v1.DeleteSliceGitMirrorRequest
+	30, // 61: gitslice.core.v1.SliceService.PushSliceGitMirror:input_type -> gitslice.core.v1.PushSliceGitMirrorRequest
+	31, // 62: gitslice.core.v1.SliceService.ReconcileSliceGitMirror:input_type -> gitslice.core.v1.ReconcileSliceGitMirrorRequest
+	33, // 63: gitslice.core.v1.SliceService.SetSliceGitMirrorPaused:input_type -> gitslice.core.v1.SetSliceGitMirrorPausedRequest
+	34, // 64: gitslice.core.v1.SliceService.DismissSliceGitMirrorAlert:input_type -> gitslice.core.v1.DismissSliceGitMirrorAlertRequest
+	1,  // 65: gitslice.core.v1.SliceService.CreateTag:input_type -> gitslice.core.v1.CreateTagRequest
+	2,  // 66: gitslice.core.v1.SliceService.ListTags:input_type -> gitslice.core.v1.ListTagsRequest
+	40, // 67: gitslice.core.v1.SliceService.ListSliceMembers:input_type -> gitslice.core.v1.ListSliceMembersRequest
+	42, // 68: gitslice.core.v1.SliceService.SetSliceMember:input_type -> gitslice.core.v1.SetSliceMemberRequest
+	43, // 69: gitslice.core.v1.SliceService.RemoveSliceMember:input_type -> gitslice.core.v1.RemoveSliceMemberRequest
+	44, // 70: gitslice.core.v1.SliceService.ListSharedSlices:input_type -> gitslice.core.v1.ListSharedSlicesRequest
+	4,  // 71: gitslice.core.v1.SliceService.CreateSlice:output_type -> gitslice.core.v1.Slice
+	4,  // 72: gitslice.core.v1.SliceService.ResolveSlice:output_type -> gitslice.core.v1.Slice
+	4,  // 73: gitslice.core.v1.SliceService.GetSlice:output_type -> gitslice.core.v1.Slice
+	11, // 74: gitslice.core.v1.SliceService.ListSlices:output_type -> gitslice.core.v1.ListSlicesResponse
+	13, // 75: gitslice.core.v1.SliceService.ListSliceDefinitionVersions:output_type -> gitslice.core.v1.ListSliceDefinitionVersionsResponse
+	5,  // 76: gitslice.core.v1.SliceService.UpdateSliceDefinition:output_type -> gitslice.core.v1.SliceDefinition
+	4,  // 77: gitslice.core.v1.SliceService.SetSliceCIDaemon:output_type -> gitslice.core.v1.Slice
+	49, // 78: gitslice.core.v1.SliceService.GetAccountCIDaemons:output_type -> gitslice.core.v1.AccountCIDaemonsResponse
+	49, // 79: gitslice.core.v1.SliceService.SetAccountCIDaemon:output_type -> gitslice.core.v1.AccountCIDaemonsResponse
+	52, // 80: gitslice.core.v1.SliceService.SetSliceSecret:output_type -> gitslice.core.v1.Empty
+	52, // 81: gitslice.core.v1.SliceService.DeleteSliceSecret:output_type -> gitslice.core.v1.Empty
+	19, // 82: gitslice.core.v1.SliceService.ListSliceSecrets:output_type -> gitslice.core.v1.ListSliceSecretsResponse
+	22, // 83: gitslice.core.v1.SliceService.DeleteSlice:output_type -> gitslice.core.v1.DeleteSliceResponse
+	4,  // 84: gitslice.core.v1.SliceService.RenameSlice:output_type -> gitslice.core.v1.Slice
+	4,  // 85: gitslice.core.v1.SliceService.SetSliceArchived:output_type -> gitslice.core.v1.Slice
+	4,  // 86: gitslice.core.v1.SliceService.SetSliceDescription:output_type -> gitslice.core.v1.Slice
+	4,  // 87: gitslice.core.v1.SliceService.SetSliceMergeOnSubmit:output_type -> gitslice.core.v1.Slice
+	4,  // 88: gitslice.core.v1.SliceService.SetSliceMergeQueueMode:output_type -> gitslice.core.v1.Slice
+	25, // 89: gitslice.core.v1.SliceService.GetSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
+	25, // 90: gitslice.core.v1.SliceService.SetSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
+	52, // 91: gitslice.core.v1.SliceService.DeleteSliceGitMirror:output_type -> gitslice.core.v1.Empty
+	25, // 92: gitslice.core.v1.SliceService.PushSliceGitMirror:output_type -> gitslice.core.v1.SliceGitMirror
+	32, // 93: gitslice.core.v1.SliceService.ReconcileSliceGitMirror:output_type -> gitslice.core.v1.ReconcileSliceGitMirrorResponse
+	25, // 94: gitslice.core.v1.SliceService.SetSliceGitMirrorPaused:output_type -> gitslice.core.v1.SliceGitMirror
+	25, // 95: gitslice.core.v1.SliceService.DismissSliceGitMirrorAlert:output_type -> gitslice.core.v1.SliceGitMirror
+	0,  // 96: gitslice.core.v1.SliceService.CreateTag:output_type -> gitslice.core.v1.Tag
+	3,  // 97: gitslice.core.v1.SliceService.ListTags:output_type -> gitslice.core.v1.ListTagsResponse
+	41, // 98: gitslice.core.v1.SliceService.ListSliceMembers:output_type -> gitslice.core.v1.ListSliceMembersResponse
+	38, // 99: gitslice.core.v1.SliceService.SetSliceMember:output_type -> gitslice.core.v1.SliceMember
+	52, // 100: gitslice.core.v1.SliceService.RemoveSliceMember:output_type -> gitslice.core.v1.Empty
+	46, // 101: gitslice.core.v1.SliceService.ListSharedSlices:output_type -> gitslice.core.v1.ListSharedSlicesResponse
+	71, // [71:102] is the sub-list for method output_type
+	40, // [40:71] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_proto_core_v1_slice_proto_init() }
@@ -3691,13 +4181,14 @@ func file_proto_core_v1_slice_proto_init() {
 		return
 	}
 	file_proto_core_v1_common_proto_init()
+	file_proto_core_v1_slice_proto_msgTypes[4].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_core_v1_slice_proto_rawDesc), len(file_proto_core_v1_slice_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   45,
+			NumMessages:   50,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

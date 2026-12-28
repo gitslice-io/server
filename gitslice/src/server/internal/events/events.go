@@ -10,6 +10,7 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/authctx"
@@ -39,21 +40,40 @@ func data(fields map[string]string) string {
 	return string(raw)
 }
 
-// WrapChangesets emits changeset events around a changeset store.
+// WrapChangesets emits changeset events around a changeset store while
+// preserving optional storage.DerivedIndexStore, storage.PerRefOutboxStore,
+// and storage.DiffChangesetLoader interfaces implemented by inner.
 func WrapChangesets(inner storage.ChangesetStore, emitter Emitter) storage.ChangesetStore {
 	wrapped := &changesetStore{ChangesetStore: inner, emitter: emitter}
-	// The repository service drains the derived indexes through the same
-	// value; keep that working.
-	if indexes, ok := inner.(storage.DerivedIndexStore); ok {
-		if perRef, ok := inner.(storage.PerRefOutboxStore); ok {
-			return &changesetStoreWithPerRefIndexes{
+	indexes, hasIndexes := inner.(storage.DerivedIndexStore)
+	perRef, hasPerRef := inner.(storage.PerRefOutboxStore)
+	diffLoader, hasDiff := inner.(storage.DiffChangesetLoader)
+	switch {
+	case hasIndexes && hasPerRef && hasDiff:
+		return &changesetStoreWithPerRefIndexesAndDiff{
+			changesetStoreWithPerRefIndexes: &changesetStoreWithPerRefIndexes{
 				changesetStoreWithIndexes: &changesetStoreWithIndexes{changesetStore: wrapped, DerivedIndexStore: indexes},
 				PerRefOutboxStore:         perRef,
-			}
+			},
+			DiffChangesetLoader: diffLoader,
 		}
+	case hasIndexes && hasPerRef:
+		return &changesetStoreWithPerRefIndexes{
+			changesetStoreWithIndexes: &changesetStoreWithIndexes{changesetStore: wrapped, DerivedIndexStore: indexes},
+			PerRefOutboxStore:         perRef,
+		}
+	case hasIndexes && hasDiff:
+		return &changesetStoreWithIndexesAndDiff{
+			changesetStoreWithIndexes: &changesetStoreWithIndexes{changesetStore: wrapped, DerivedIndexStore: indexes},
+			DiffChangesetLoader:       diffLoader,
+		}
+	case hasIndexes:
 		return &changesetStoreWithIndexes{changesetStore: wrapped, DerivedIndexStore: indexes}
+	case hasDiff:
+		return &changesetStoreWithDiff{changesetStore: wrapped, DiffChangesetLoader: diffLoader}
+	default:
+		return wrapped
 	}
-	return wrapped
 }
 
 type changesetStore struct {
@@ -69,6 +89,21 @@ type changesetStoreWithIndexes struct {
 type changesetStoreWithPerRefIndexes struct {
 	*changesetStoreWithIndexes
 	storage.PerRefOutboxStore
+}
+
+type changesetStoreWithDiff struct {
+	*changesetStore
+	storage.DiffChangesetLoader
+}
+
+type changesetStoreWithIndexesAndDiff struct {
+	*changesetStoreWithIndexes
+	storage.DiffChangesetLoader
+}
+
+type changesetStoreWithPerRefIndexesAndDiff struct {
+	*changesetStoreWithPerRefIndexes
+	storage.DiffChangesetLoader
 }
 
 func (s *changesetStore) Create(ctx context.Context, subjectID string, req *corev1.CreateChangesetRequest) (*corev1.Changeset, error) {
@@ -128,6 +163,31 @@ func (s *changesetStore) Approve(ctx context.Context, changesetID, subjectID str
 	return res, err
 }
 
+func (s *changesetStore) SubmitChangesetReview(ctx context.Context, in storage.SubmitReviewInput) (*corev1.ChangesetReview, error) {
+	rev, err := s.ChangesetStore.SubmitChangesetReview(ctx, in)
+	if err == nil && strings.EqualFold(strings.TrimSpace(in.Verdict), "approved") {
+		s.emitter.Emit(ctx, storage.Event{
+			Kind:           storage.EventChangesetApproved,
+			ChangesetID:    in.ChangesetID,
+			ActorSubjectID: actor(ctx, in.SubjectID),
+		})
+	}
+	return rev, err
+}
+
+func (s *changesetStore) MarkSubmittedFromExternal(ctx context.Context, changesetID, commitID string) (bool, error) {
+	transitioned, err := s.ChangesetStore.MarkSubmittedFromExternal(ctx, changesetID, commitID)
+	if err == nil && transitioned {
+		s.emitter.Emit(ctx, storage.Event{
+			Kind:           storage.EventChangesetSubmitted,
+			ChangesetID:    changesetID,
+			CommitID:       commitID,
+			ActorSubjectID: actor(ctx, ""),
+		})
+	}
+	return transitioned, err
+}
+
 func (s *changesetStore) ReportCheckResult(ctx context.Context, changesetID, subjectID, checkName, status string) (*corev1.ReportCheckResultResponse, error) {
 	res, err := s.ChangesetStore.ReportCheckResult(ctx, changesetID, subjectID, checkName, status)
 	if err == nil && terminalCheckStatus(status) {
@@ -178,14 +238,24 @@ func terminalCheckStatus(status string) bool {
 	return false
 }
 
-// WrapChecks emits check_run.completed when a check run finishes.
+// WrapChecks emits check_run.completed when a check run finishes while
+// preserving optional storage.BatchCheckRunSummaryStore implemented by inner.
 func WrapChecks(inner storage.CheckStore, emitter Emitter) storage.CheckStore {
-	return &checkStore{CheckStore: inner, emitter: emitter}
+	wrapped := &checkStore{CheckStore: inner, emitter: emitter}
+	if batch, ok := inner.(storage.BatchCheckRunSummaryStore); ok {
+		return &checkStoreWithBatchSummary{checkStore: wrapped, BatchCheckRunSummaryStore: batch}
+	}
+	return wrapped
 }
 
 type checkStore struct {
 	storage.CheckStore
 	emitter Emitter
+}
+
+type checkStoreWithBatchSummary struct {
+	*checkStore
+	storage.BatchCheckRunSummaryStore
 }
 
 func (s *checkStore) UpdateCheckRunStatus(ctx context.Context, runID, status string, exitCode int32, summary string) (*corev1.CheckRun, error) {
@@ -258,6 +328,196 @@ func (s *sliceStore) CreateTag(ctx context.Context, tag storage.SliceTag) (*stor
 		})
 	}
 	return created, isNew, err
+}
+
+// WrapIssues emits issue.* events around an issue store.
+func WrapIssues(inner storage.IssueStore, emitter Emitter) storage.IssueStore {
+	if inner == nil {
+		return nil
+	}
+	return &issueStore{IssueStore: inner, emitter: emitter}
+}
+
+type issueStore struct {
+	storage.IssueStore
+	emitter Emitter
+}
+
+func jsonString(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func addedStrings(before, after []string) []string {
+	if len(after) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(before))
+	for _, b := range before {
+		seen[b] = true
+	}
+	var added []string
+	for _, a := range after {
+		if a != "" && !seen[a] {
+			added = append(added, a)
+			seen[a] = true
+		}
+	}
+	return added
+}
+
+func (s *issueStore) CreateIssue(ctx context.Context, in storage.CreateIssueInput) (*corev1.Issue, error) {
+	issue, err := s.IssueStore.CreateIssue(ctx, in)
+	if err == nil && issue != nil {
+		act := actor(ctx, in.AuthorSubjectID)
+		s.emitter.Emit(ctx, storage.Event{
+			Kind:           storage.EventIssueCreated,
+			SliceID:        in.SliceID,
+			IssueID:        issue.Id,
+			ActorSubjectID: act,
+		})
+		if len(issue.Labels) > 0 {
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueLabeled,
+				SliceID:        in.SliceID,
+				IssueID:        issue.Id,
+				ActorSubjectID: act,
+				Data: jsonString(map[string]any{
+					"label":        issue.Labels[0],
+					"added_labels": issue.Labels,
+				}),
+			})
+		}
+		if len(issue.Assignees) > 0 {
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueAssigned,
+				SliceID:        in.SliceID,
+				IssueID:        issue.Id,
+				ActorSubjectID: act,
+				Data: jsonString(map[string]any{
+					"added_assignees": issue.Assignees,
+				}),
+			})
+		}
+	}
+	return issue, err
+}
+
+func (s *issueStore) UpdateIssue(ctx context.Context, in storage.UpdateIssueInput) (*corev1.Issue, error) {
+	prev, _ := s.IssueStore.GetIssue(ctx, in.ID)
+	updated, err := s.IssueStore.UpdateIssue(ctx, in)
+	if err != nil || updated == nil {
+		return updated, err
+	}
+	act := actor(ctx, in.ActorSubjectID)
+	emittedSpecialized := false
+
+	if in.UpdateLabels {
+		var prevLabels []string
+		if prev != nil {
+			prevLabels = prev.Labels
+		}
+		if added := addedStrings(prevLabels, updated.Labels); len(added) > 0 {
+			emittedSpecialized = true
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueLabeled,
+				IssueID:        updated.Id,
+				ActorSubjectID: act,
+				Data: jsonString(map[string]any{
+					"label":        added[0],
+					"added_labels": added,
+				}),
+			})
+		}
+	}
+	if in.UpdateAssignees {
+		var prevAssignees []string
+		if prev != nil {
+			prevAssignees = prev.Assignees
+		}
+		if added := addedStrings(prevAssignees, updated.Assignees); len(added) > 0 {
+			emittedSpecialized = true
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueAssigned,
+				IssueID:        updated.Id,
+				ActorSubjectID: act,
+				Data: jsonString(map[string]any{
+					"added_assignees": added,
+				}),
+			})
+		}
+	}
+	prevStatus := ""
+	if prev != nil {
+		prevStatus = prev.Status
+	}
+	if in.Status != nil && updated.Status != prevStatus {
+		switch updated.Status {
+		case "closed":
+			emittedSpecialized = true
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueClosed,
+				IssueID:        updated.Id,
+				ChangesetID:    in.ClosedByChangeset,
+				ActorSubjectID: act,
+			})
+		case "open":
+			if prevStatus == "closed" {
+				emittedSpecialized = true
+				s.emitter.Emit(ctx, storage.Event{
+					Kind:           storage.EventIssueReopened,
+					IssueID:        updated.Id,
+					ActorSubjectID: act,
+				})
+			}
+		}
+	}
+	titleOrBodyChanged := prev == nil || (in.Title != nil && prev.Title != updated.Title) || (in.Body != nil && prev.Body != updated.Body)
+	if titleOrBodyChanged || !emittedSpecialized {
+		s.emitter.Emit(ctx, storage.Event{
+			Kind:           storage.EventIssueUpdated,
+			IssueID:        updated.Id,
+			ActorSubjectID: act,
+		})
+	}
+	return updated, nil
+}
+
+func (s *issueStore) CreateIssueComment(ctx context.Context, issueID, authorSubjectID, body string) (*corev1.IssueComment, error) {
+	comment, err := s.IssueStore.CreateIssueComment(ctx, issueID, authorSubjectID, body)
+	if err == nil && comment != nil {
+		s.emitter.Emit(ctx, storage.Event{
+			Kind:           storage.EventIssueCommented,
+			IssueID:        issueID,
+			ActorSubjectID: actor(ctx, authorSubjectID),
+			Data: jsonString(map[string]any{
+				"comment_id": comment.Id,
+			}),
+		})
+	}
+	return comment, err
+}
+
+func (s *issueStore) CloseFixedIssuesForChangeset(ctx context.Context, changesetID, actorSubjectID string) ([]*corev1.Issue, error) {
+	closed, err := s.IssueStore.CloseFixedIssuesForChangeset(ctx, changesetID, actorSubjectID)
+	if err == nil {
+		act := actor(ctx, actorSubjectID)
+		for _, issue := range closed {
+			if issue == nil {
+				continue
+			}
+			s.emitter.Emit(ctx, storage.Event{
+				Kind:           storage.EventIssueClosed,
+				IssueID:        issue.Id,
+				ChangesetID:    changesetID,
+				ActorSubjectID: act,
+			})
+		}
+	}
+	return closed, err
 }
 
 // discard is an Emitter that drops events.

@@ -8,6 +8,7 @@ import (
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // standbyPollAfter is how long a detached daemon waits between polls. It sets
@@ -28,8 +29,20 @@ func (s *RunnerService) StandbyPoll(ctx context.Context, req *corev1.StandbyPoll
 	if err != nil {
 		return nil, err
 	}
+	if err := requireUnrestrictedKey(ctx, subjectID); err != nil {
+		return nil, err
+	}
 	if !isAutomationDaemonRuntime(req.GetRuntime()) {
 		return nil, status.Error(codes.FailedPrecondition, "only a runner daemon (gs runner start) can wait on standby; stay connected instead")
+	}
+	if s.gate != nil && !s.gate.Awake() {
+		// Server is scaled-to-zero idle: no user traffic has arrived to enqueue
+		// checks, so avoid touching SQL and keep the database asleep.
+		return &corev1.StandbyPollResponse{
+			Pending:          false,
+			PollAfterMs:      standbyPollAfter.Milliseconds(),
+			LatestCliVersion: s.cachedLatestCLIVersion(),
+		}, nil
 	}
 	account, err := s.daemonAccountForSubject(ctx, subjectID)
 	if err != nil {
@@ -46,6 +59,7 @@ func (s *RunnerService) StandbyPoll(ctx context.Context, req *corev1.StandbyPoll
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyRunnerIfChanged(ctx, daemon)
 	pending := false
 	if s.Checks != nil {
 		// Queued runs this process may claim, or runs it already holds
@@ -55,10 +69,32 @@ func (s *RunnerService) StandbyPoll(ctx context.Context, req *corev1.StandbyPoll
 			return nil, grpcError(err)
 		}
 	}
+	if !pending && s.Automations != nil {
+		ownerSubject := subjectID
+		if owners, oerr := s.Agents.DaemonSubjects(ctx, []string{daemon.GetId()}); oerr == nil && owners[daemon.GetId()] != "" {
+			ownerSubject = owners[daemon.GetId()]
+		}
+		for _, acct := range daemonServedAccounts(ctx, daemon, s.Agents, s.Slices) {
+			runs, listErr := s.Automations.ListQueuedRunnerRuns(ctx, acct, "", 50)
+			if listErr != nil {
+				continue
+			}
+			for _, run := range runs {
+				if daemonMatchesAutomationRun(daemon, ownerSubject, run) {
+					pending = true
+					break
+				}
+			}
+			if pending {
+				break
+			}
+		}
+	}
 	resp := &corev1.StandbyPollResponse{
-		DaemonId:    daemon.Id,
-		Pending:     pending,
-		PollAfterMs: standbyPollAfter.Milliseconds(),
+		DaemonId:         daemon.Id,
+		Pending:          pending,
+		PollAfterMs:      standbyPollAfter.Milliseconds(),
+		LatestCliVersion: s.LatestCLIVersion(ctx),
 	}
 	if s.doorbell != nil {
 		// The daemon waits on the doorbell and polls only as a safety net
@@ -74,6 +110,9 @@ func (s *RunnerService) StandbyPoll(ctx context.Context, req *corev1.StandbyPoll
 			// stale after DaemonStaleAfter and appear offline.
 			resp.SafetyPollAfterMs = doorbellSafetyPoll.Milliseconds()
 			standbyUntil = now.Add(doorbellSafetyPoll + doorbellStandbyGrace)
+			s.trackStandbyDaemon(daemon.Id, req.GetVersion(), standbyUntil)
+		} else {
+			s.untrackStandbyDaemon(daemon.Id)
 		}
 		if err := s.Agents.SetDaemonStandby(ctx, daemon.Id, standbyUntil); err != nil {
 			return nil, grpcError(err)
@@ -90,20 +129,9 @@ func mergeRunnerMetadata(meta *corev1.RunnerMetadata, runtimes []string, allowHo
 	if meta == nil {
 		return nil
 	}
-	out := &corev1.RunnerMetadata{
-		Os:                meta.GetOs(),
-		Arch:              meta.GetArch(),
-		OsVersion:         meta.GetOsVersion(),
-		CpuCores:          meta.GetCpuCores(),
-		CpuModel:          meta.GetCpuModel(),
-		MemoryBytes:       meta.GetMemoryBytes(),
-		DiskFreeBytes:     meta.GetDiskFreeBytes(),
-		ContainerRuntimes: append([]string(nil), meta.GetContainerRuntimes()...),
-		AllowHostExec:     meta.GetAllowHostExec(),
-		CheckConcurrency:  meta.GetCheckConcurrency(),
-		Labels:            append([]string(nil), meta.GetLabels()...),
-		Hostname:          meta.GetHostname(),
-		UptimeSeconds:     meta.GetUptimeSeconds(),
+	out, ok := proto.Clone(meta).(*corev1.RunnerMetadata)
+	if !ok || out == nil {
+		return nil
 	}
 	if len(out.ContainerRuntimes) == 0 && len(runtimes) > 0 {
 		out.ContainerRuntimes = append([]string(nil), runtimes...)

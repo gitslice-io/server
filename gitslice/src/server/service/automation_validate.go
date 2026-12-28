@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 
 	"gitslice.io/gitslice/server/internal/automations"
 )
@@ -16,9 +17,10 @@ type automationValidateResponse struct {
 	Error           string   `json:"error,omitempty"`
 }
 
-// ServeValidateHTTP parses and validates a raw .gitslice/automations.yaml body
-// against this server's exact automation schema, allowing `gs automation validate`
-// to catch version/schema mismatches before a changeset lands.
+// ServeValidateHTTP parses and validates a raw .gitslice/config.yaml,
+// .gitslice/automations/*.yaml, or .gitslice/workflows/*.yaml body against
+// this server's exact automation schema, allowing `gs automation validate` to
+// catch version/schema mismatches before a changeset lands.
 func (s *AutomationService) ServeValidateHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -34,7 +36,22 @@ func (s *AutomationService) ServeValidateHTTP(w http.ResponseWriter, r *http.Req
 		http.Error(w, "request body exceeds maximum automation file size", http.StatusRequestEntityTooLarge)
 		return
 	}
-	parsed, parseErr := automations.Parse(body)
+	var (
+		parsed   *automations.File
+		parseErr error
+	)
+	if cfgPath := strings.TrimSpace(r.URL.Query().Get("path")); cfgPath != "" {
+		f, problems, _, err := automations.ParseFilePartial(cfgPath, body)
+		if err != nil {
+			parseErr = err
+		} else if len(problems) > 0 {
+			parseErr = &automations.ParseError{Message: problems[0].Message}
+		} else {
+			parsed = f
+		}
+	} else {
+		parsed, _, parseErr = automations.ParseConfig(body)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if parseErr != nil {
 		_ = json.NewEncoder(w).Encode(automationValidateResponse{
@@ -43,11 +60,14 @@ func (s *AutomationService) ServeValidateHTTP(w http.ResponseWriter, r *http.Req
 		})
 		return
 	}
-	names := make([]string, 0, len(parsed.Automations))
-	for name := range parsed.Automations {
-		names = append(names, name)
+	var names []string
+	if parsed != nil {
+		names = make([]string, 0, len(parsed.Automations))
+		for name := range parsed.Automations {
+			names = append(names, name)
+		}
+		sort.Strings(names)
 	}
-	sort.Strings(names)
 	_ = json.NewEncoder(w).Encode(automationValidateResponse{
 		Valid:           true,
 		AutomationCount: len(names),

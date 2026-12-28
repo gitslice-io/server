@@ -5,16 +5,36 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"gitslice.io/gitslice/proto/core/v1"
-	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/gitmirror"
 	"gitslice.io/gitslice/server/internal/analytics"
 	"gitslice.io/gitslice/server/internal/authz"
+	"gitslice.io/gitslice/server/service/internal/svckit"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const (
+	sliceSizeEstimateMaxFiles = 50_001
+	sliceSizeEstimateTimeout  = 50 * time.Millisecond
+	sliceSizeCacheMaxEntries  = 256
+)
+
+type sliceSizeCacheKey struct {
+	rootTreeID  string
+	sliceID     string
+	includedKey string
+}
+
+type sliceSizeEstimate struct {
+	fileCount  int64
+	totalBytes int64
+}
 
 // SliceService implements gitslice.core.v1.SliceService for creating,
 // resolving, updating, sharing, tagging, and mirroring slices.
@@ -27,6 +47,10 @@ type SliceService struct {
 	Objects         ObjectStore
 	Analytics       analytics.Client
 	gitMirrorRunner *gitmirror.Runner
+	watch           *notification.WatchHub
+
+	sizeMu    sync.RWMutex
+	sizeCache map[sliceSizeCacheKey]sliceSizeEstimate
 }
 
 func (s *SliceService) CreateSlice(ctx context.Context, req *corev1.CreateSliceRequest) (*corev1.Slice, error) {
@@ -78,11 +102,11 @@ func (s *SliceService) CreateSlice(ctx context.Context, req *corev1.CreateSliceR
 		return nil, err
 	}
 	if len(missing) > 0 {
-		msg := fmt.Sprintf("Create directory for slice %s:%s", ref.Account, ref.Slice)
+		msg := fmt.Sprintf("Create directory for slice %s/%s", ref.Account, ref.Slice)
 		if len(missing) > 1 {
-			msg = fmt.Sprintf("Create directories for slice %s:%s", ref.Account, ref.Slice)
+			msg = fmt.Sprintf("Create directories for slice %s/%s", ref.Account, ref.Slice)
 		}
-		targetRef, refErr := resolveSliceTargetRef(ctx, s.Auth, &corev1.Slice{Ref: ref, Definition: def}, "")
+		targetRef, refErr := resolveAccountTargetRef(ctx, s.Auth, ref.GetAccount(), "")
 		if refErr != nil {
 			return nil, refErr
 		}
@@ -104,7 +128,8 @@ func (s *SliceService) CreateSlice(ctx context.Context, req *corev1.CreateSliceR
 		}
 	}
 	if slice != nil {
-		s.syncSliceManifest(ctx, subjectID, slice, fmt.Sprintf("Create slice manifest for %s:%s", ref.Account, ref.Slice))
+		s.syncSliceManifest(ctx, subjectID, slice, fmt.Sprintf("Create slice manifest for %s/%s", ref.Account, ref.Slice))
+		s.populateSliceHeadAndSize(ctx, slice)
 		captureAnalytics(ctx, s.Analytics, analytics.EventSliceCreated, map[string]any{
 			analytics.PropSliceID: slice.Id,
 		})
@@ -118,7 +143,12 @@ func (s *SliceService) ResolveSlice(ctx context.Context, req *corev1.ResolveSlic
 	if err != nil {
 		return nil, err
 	}
-	return resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, ref, authz.ActionRead)
+	slice, err := resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, ref, authz.ActionRead)
+	if err != nil {
+		return nil, err
+	}
+	s.populateSliceHeadAndSize(ctx, slice)
+	return slice, nil
 }
 
 func (s *SliceService) GetSlice(ctx context.Context, req *corev1.GetSliceRequest) (*corev1.Slice, error) {
@@ -130,7 +160,105 @@ func (s *SliceService) GetSlice(ctx context.Context, req *corev1.GetSliceRequest
 	if err := authorize(ctx, s.Auth, subjectID, slice, authz.ActionRead); err != nil {
 		return nil, err
 	}
+	s.populateSliceHeadAndSize(ctx, slice)
 	return slice, nil
+}
+
+// populateSliceHeadAndSize populates TargetRef, HeadCommitId, and (using a
+// bounded, short-timeout walk cached by rootTreeID/sliceID/includedPaths)
+// EstimatedFileCount and EstimatedTotalBytes.
+func (s *SliceService) populateSliceHeadAndSize(ctx context.Context, slice *corev1.Slice) {
+	if s == nil || slice == nil {
+		return
+	}
+	targetRef, err := resolveSliceTargetRef(ctx, s.Auth, slice, "")
+	if err != nil || strings.TrimSpace(targetRef) == "" {
+		return
+	}
+	slice.TargetRef = targetRef
+	if s.Repository == nil {
+		return
+	}
+	head, err := s.Repository.GetRef(ctx, targetRef)
+	if err != nil || head == nil || strings.TrimSpace(head.GetCommitId()) == "" {
+		return
+	}
+	slice.HeadCommitId = head.GetCommitId()
+	included := slice.GetDefinition().GetIncludedPaths()
+	if len(included) == 0 {
+		return
+	}
+	rootTreeID, err := s.Repository.RootTreeForCommit(ctx, head.GetCommitId())
+	if err != nil || strings.TrimSpace(rootTreeID) == "" {
+		return
+	}
+	cacheKey := sliceSizeCacheKey{
+		rootTreeID:  rootTreeID,
+		sliceID:     slice.GetId(),
+		includedKey: strings.Join(included, "\x00"),
+	}
+	s.sizeMu.RLock()
+	if cached, ok := s.sizeCache[cacheKey]; ok {
+		s.sizeMu.RUnlock()
+		fc, tb := cached.fileCount, cached.totalBytes
+		slice.EstimatedFileCount = &fc
+		slice.EstimatedTotalBytes = &tb
+		return
+	}
+	s.sizeMu.RUnlock()
+
+	estCtx, cancel := context.WithTimeout(ctx, sliceSizeEstimateTimeout)
+	defer cancel()
+
+	var (
+		fileCount  int64
+		totalBytes int64
+		seen       map[string]struct{}
+	)
+	if len(included) > 1 {
+		seen = make(map[string]struct{}, 64)
+	}
+	for _, prefix := range included {
+		if fileCount >= sliceSizeEstimateMaxFiles {
+			break
+		}
+		walkErr := s.Repository.WalkTreeAtTree(estCtx, rootTreeID, prefix, "", func(entry storage.TreeEntry) (bool, error) {
+			if entry.Kind == "dir" {
+				return true, nil
+			}
+			if seen != nil {
+				if _, dup := seen[entry.Path]; dup {
+					return true, nil
+				}
+				seen[entry.Path] = struct{}{}
+			}
+			fileCount++
+			if entry.Size > 0 {
+				totalBytes += entry.Size
+			}
+			if fileCount >= sliceSizeEstimateMaxFiles {
+				return false, nil
+			}
+			return true, nil
+		})
+		if walkErr != nil && !errors.Is(walkErr, storage.ErrNotFound) {
+			return
+		}
+		if estCtx.Err() != nil && fileCount < sliceSizeEstimateMaxFiles {
+			return
+		}
+	}
+
+	s.sizeMu.Lock()
+	if s.sizeCache == nil || len(s.sizeCache) >= sliceSizeCacheMaxEntries {
+		s.sizeCache = make(map[sliceSizeCacheKey]sliceSizeEstimate, 32)
+	}
+	s.sizeCache[cacheKey] = sliceSizeEstimate{fileCount: fileCount, totalBytes: totalBytes}
+	s.sizeMu.Unlock()
+
+	fc, tb := fileCount, totalBytes
+	slice.EstimatedFileCount = &fc
+	slice.EstimatedTotalBytes = &tb
 }
 
 const (
@@ -145,37 +273,15 @@ const (
 // exist is not found.
 func (s *SliceService) ListSlices(ctx context.Context, req *corev1.ListSlicesRequest) (*corev1.ListSlicesResponse, error) {
 	subjectID := optionalSubject(ctx)
-	account, err := normalizeServiceSlug(req.Account, "account")
+	vis, err := svckit.ResolveAccountSliceVisibility(ctx, s.Auth, subjectID, req.Account)
 	if err != nil {
 		return nil, err
 	}
-	kind, err := s.Auth.AccountKind(ctx, account)
-	if err != nil {
-		return nil, grpcError(err)
-	}
-	p, hasPrincipal := authctx.PrincipalFrom(ctx)
-	scoped := hasPrincipal && p.KeyID != "" && p.SubjectID == subjectID && p.HasSliceScope
-	member := false
-	if subjectID != "" {
-		memberCtx := ctx
-		if scoped {
-			// A slice-scoped key may only list slices inside its scope that the
-			// underlying subject is allowed to read (including private slices of its
-			// own account), never unrelated slices of the account.
-			memberCtx = authctx.WithPrincipal(ctx, authctx.Principal{SubjectID: subjectID})
-		}
-		if member, err = canAuthorizeAccount(memberCtx, s.Auth, subjectID, account, authz.ActionRead); err != nil {
-			return nil, err
-		}
-	}
-	visibilityMode := "public"
-	switch {
-	case member:
-		visibilityMode = "all"
-	case subjectID != "":
-		// Outside the account: the public slices and any shared with them.
-		visibilityMode = "visible"
-	}
+	account := vis.Account
+	kind := vis.AccountKind
+	visibilityMode := vis.VisibilityMode
+	scoped := vis.Scoped
+	p := vis.Principal
 	sortOrder, err := storage.NormalizeSliceSort(req.GetSort())
 	if err != nil {
 		return nil, grpcError(err)
@@ -210,6 +316,7 @@ func (s *SliceService) ListSlices(ctx context.Context, req *corev1.ListSlicesReq
 						} else {
 							next = batchNext
 						}
+						s.populateSliceTargetRefs(ctx, out)
 						return &corev1.ListSlicesResponse{Slices: out, NextCursor: next, AccountKind: kind}, nil
 					}
 				}
@@ -219,13 +326,42 @@ func (s *SliceService) ListSlices(ctx context.Context, req *corev1.ListSlicesReq
 			}
 			after = batchNext
 		}
+		s.populateSliceTargetRefs(ctx, out)
 		return &corev1.ListSlicesResponse{Slices: out, NextCursor: next, AccountKind: kind}, nil
 	}
 	slices, next, err := s.Slices.ListSorted(ctx, account, visibilityMode, subjectID, req.Cursor, pageSize, req.IncludeArchived, sortOrder)
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.populateSliceTargetRefs(ctx, slices)
 	return &corev1.ListSlicesResponse{Slices: slices, NextCursor: next, AccountKind: kind}, nil
+}
+
+func (s *SliceService) populateSliceTargetRefs(ctx context.Context, slices []*corev1.Slice) {
+	if s == nil || len(slices) == 0 {
+		return
+	}
+	cache := make(map[string]string, 2)
+	for _, sl := range slices {
+		if sl == nil {
+			continue
+		}
+		account, ok := storage.SliceTargetAccount(sl)
+		if !ok {
+			sl.TargetRef = storage.DefaultTargetRef
+			continue
+		}
+		if ref, ok := cache[account]; ok {
+			sl.TargetRef = ref
+			continue
+		}
+		ref, err := resolveAccountTargetRef(ctx, s.Auth, account, "")
+		if err != nil || strings.TrimSpace(ref) == "" {
+			ref = storage.DefaultTargetRef
+		}
+		cache[account] = ref
+		sl.TargetRef = ref
+	}
 }
 
 func (s *SliceService) ListSliceDefinitionVersions(ctx context.Context, req *corev1.ListSliceDefinitionVersionsRequest) (*corev1.ListSliceDefinitionVersionsResponse, error) {
@@ -286,7 +422,7 @@ func (s *SliceService) UpdateSliceDefinition(ctx context.Context, req *corev1.Up
 	}
 	if !sameStringSet(current.Definition.GetIncludedPaths(), definition.GetIncludedPaths()) {
 		if updated, getErr := s.Slices.Get(ctx, req.SliceId); getErr == nil && updated != nil {
-			s.syncSliceManifest(ctx, subjectID, updated, fmt.Sprintf("Update slice manifest paths for %s:%s", updated.GetRef().GetAccount(), updated.GetRef().GetSlice()))
+			s.syncSliceManifest(ctx, subjectID, updated, fmt.Sprintf("Update slice manifest paths for %s/%s", updated.GetRef().GetAccount(), updated.GetRef().GetSlice()))
 		}
 	}
 	return definition, nil
@@ -352,10 +488,19 @@ func (s *SliceService) SetSliceCIDaemon(ctx context.Context, req *corev1.SetSlic
 				return nil, grpcError(err)
 			}
 		case status.Code(err) == codes.NotFound:
-			// Not theirs: it must be exposed to this slice by its owner.
+			// Not theirs: it must be exposed to this slice (or to the account's
+			// home slice for account-level sharing) by its owner.
 			exposed, exposedErr := s.Agents.DaemonExposedTo(ctx, daemonID, current.Id)
 			if exposedErr != nil {
 				return nil, grpcError(exposedErr)
+			}
+			if !exposed {
+				if homeID := accountHomeSliceID(ctx, s.Slices, current.GetRef().GetAccount()); homeID != "" && homeID != current.Id {
+					exposed, exposedErr = s.Agents.DaemonExposedTo(ctx, daemonID, homeID)
+					if exposedErr != nil {
+						return nil, grpcError(exposedErr)
+					}
+				}
 			}
 			if !exposed {
 				return nil, err
@@ -367,6 +512,9 @@ func (s *SliceService) SetSliceCIDaemon(ctx context.Context, req *corev1.SetSlic
 	updated, err := s.Slices.SetCIDaemons(ctx, current.Id, next)
 	if err != nil {
 		return nil, grpcError(err)
+	}
+	if s.watch != nil && daemonID != "" {
+		s.watch.NotifyRunner(ctx, current.GetRef().GetAccount(), daemonID, "runner.updated")
 	}
 	return updated, nil
 }
@@ -439,13 +587,39 @@ func (s *SliceService) SetAccountCIDaemon(ctx context.Context, req *corev1.SetAc
 		if s.Agents == nil {
 			return nil, status.Error(codes.FailedPrecondition, "agent daemons are not available")
 		}
-		if _, _, err := manageableDaemon(ctx, s.Auth, s.Agents, subjectID, daemonID); err != nil {
+		_, _, err := manageableDaemon(ctx, s.Auth, s.Agents, subjectID, daemonID)
+		switch {
+		case err == nil:
+			// Auto-expose manageable daemons to <account>/home so setting an
+			// account runner is a single step (matching SetSliceCIDaemon).
+			if homeID := accountHomeSliceID(ctx, s.Slices, account); homeID != "" {
+				if expErr := s.Agents.ExposeDaemon(ctx, daemonID, homeID, subjectID); expErr != nil {
+					return nil, grpcError(expErr)
+				}
+			}
+		case status.Code(err) == codes.NotFound:
+			// Not managed by caller: allow if its owner exposed it to <account>/home.
+			exposed := false
+			if homeID := accountHomeSliceID(ctx, s.Slices, account); homeID != "" {
+				var exposedErr error
+				exposed, exposedErr = s.Agents.DaemonExposedTo(ctx, daemonID, homeID)
+				if exposedErr != nil {
+					return nil, grpcError(exposedErr)
+				}
+			}
+			if !exposed {
+				return nil, err
+			}
+		default:
 			return nil, err
 		}
 	}
 	ids, names, err := s.Slices.SetAccountCIDaemons(ctx, account, next)
 	if err != nil {
 		return nil, grpcError(err)
+	}
+	if s.watch != nil && daemonID != "" {
+		s.watch.NotifyRunner(ctx, account, daemonID, "runner.updated")
 	}
 	return &corev1.AccountCIDaemonsResponse{
 		Account:     account,
@@ -560,11 +734,13 @@ func (s *SliceService) DeleteSlice(ctx context.Context, req *corev1.DeleteSliceR
 			return nil, grpcError(err)
 		}
 		s.deleteSliceManifest(ctx, subjectID, slice)
+		s.notifyMirrorInbox(ctx, slice.GetRef().GetAccount())
 		return &corev1.DeleteSliceResponse{SliceId: req.SliceId}, nil
 	}
 	if err := s.retireSlice(ctx, slice); err != nil {
 		return nil, err
 	}
 	s.deleteSliceManifest(ctx, subjectID, slice)
+	s.notifyMirrorInbox(ctx, slice.GetRef().GetAccount())
 	return &corev1.DeleteSliceResponse{SliceId: req.SliceId, HistoryKept: true}, nil
 }

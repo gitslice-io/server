@@ -2,11 +2,12 @@ package automations
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +18,36 @@ import (
 	"gitslice.io/gitslice/server/internal/outbound"
 	"gitslice.io/gitslice/server/storage"
 )
+
+const (
+	// DefaultDaemonCheckTimeout is the fallback execution timeout for a
+	// daemon-backed container bash check when the automation omits timeout.
+	DefaultDaemonCheckTimeout = 20 * time.Minute
+	// DefaultDaemonCheckQueueTimeout bounds how long a daemon-backed check may
+	// wait in the CI runner queue before starting. Separating queue wait from
+	// execution timeout prevents bursts of queued checks from timing out before
+	// a runner slot becomes free.
+	DefaultDaemonCheckQueueTimeout = 2 * time.Hour
+	// DaemonCheckExecGrace gives the CI daemon a small cushion past
+	// spec.Automation.Timeout to emit its own timeout exit/logs before the
+	// server's expiry sweeper forcibly terminates the automation run.
+	DaemonCheckExecGrace = 2 * time.Minute
+)
+
+func daemonCheckTimeout(spec RunSpec) time.Duration {
+	if spec.Automation.Timeout > 0 {
+		return spec.Automation.Timeout
+	}
+	return DefaultDaemonCheckTimeout
+}
+
+func daemonCheckQueueDeadline(now time.Time, execTimeout time.Duration) time.Time {
+	wait := DefaultDaemonCheckQueueTimeout
+	if minExec := execTimeout + DaemonCheckExecGrace; minExec > wait {
+		wait = minExec
+	}
+	return now.Add(wait)
+}
 
 // OpenChecks lists a run's checks that are still queued or running.
 func (e *Engine) OpenChecks(ctx context.Context, run storage.AutomationRun) []*corev1.CheckRun {
@@ -53,10 +84,22 @@ func (e *Engine) CloseChecks(ctx context.Context, run storage.AutomationRun, sta
 	for _, check := range e.OpenChecks(ctx, run) {
 		if _, err := e.stores.Checks.UpdateCheckRunStatus(ctx, check.GetId(), status, exitCode, summary); err != nil && !errors.Is(err, storage.ErrConflict) {
 			slog.WarnContext(ctx, "close trigger check", "run", run.ID, "check", check.GetId(), "error", err)
-		} else if err == nil && canceler != nil && check.GetDaemonId() != "" {
-			canceler.CancelCheckRun(check)
+		} else if err == nil {
+			if run.Metrics != nil {
+				_ = e.stores.Checks.SetCheckRunMetrics(ctx, check.GetId(), run.Metrics)
+			}
+			if canceler != nil && check.GetDaemonId() != "" {
+				canceler.CancelCheckRun(check)
+			}
 		}
 	}
+}
+
+// IsPreviewRun reports whether run (or its stored spec) originated from an
+// unlanded changeset definition (--from-changeset) and must never write
+// authoritative check_results, participate in check reuse, or warm caches.
+func IsPreviewRun(run storage.AutomationRun, spec RunSpec) bool {
+	return run.IsPreview || spec.IsPreview || strings.TrimSpace(spec.DefinitionTree) != ""
 }
 
 // EnsureProjectedChecks creates queued CheckRun rows for a changeset-scoped
@@ -65,8 +108,13 @@ func (e *Engine) CloseChecks(ctx context.Context, run storage.AutomationRun, sta
 // the automation as an active check without requiring manual gs-auto check calls.
 // Daemon-backed container bash runs (UsesDaemonContainer) skip this step because
 // launchDaemonBash creates their real "ci" CheckRun on the slice/account daemon.
+// Unlanded preview runs (--from-changeset) are always skipped so they never
+// project fake checks onto a changeset.
 func (e *Engine) EnsureProjectedChecks(ctx context.Context, run storage.AutomationRun) {
 	if e == nil || e.stores.Checks == nil || run.Action != ActionBash || run.ChangesetID == "" || run.PatchsetID == "" {
+		return
+	}
+	if run.IsPreview {
 		return
 	}
 	if run.Status != storage.AutomationRunQueued && run.Status != storage.AutomationRunRunning {
@@ -74,6 +122,9 @@ func (e *Engine) EnsureProjectedChecks(ctx context.Context, run storage.Automati
 	}
 	var spec RunSpec
 	if json.Unmarshal(run.Spec, &spec) != nil || len(spec.Automation.Checks) == 0 {
+		return
+	}
+	if IsPreviewRun(run, spec) {
 		return
 	}
 	if e.isDaemonBackedRun(ctx, run) {
@@ -234,6 +285,10 @@ func (e *Engine) launchDaemonBash(ctx context.Context, queued storage.Automation
 		fail("container bash automations without runs_on require a changeset event")
 		return
 	}
+	if err := e.ValidateSliceBindingForClaim(ctx, *run); err != nil {
+		fail(err.Error())
+		return
+	}
 	if e.launcher == nil {
 		fail("this server cannot run daemon container bash automations")
 		return
@@ -250,11 +305,11 @@ func (e *Engine) launchDaemonBash(ctx context.Context, queued storage.Automation
 		}
 		return
 	}
-	timeout := spec.Automation.Timeout
-	if timeout <= 0 {
-		timeout = 20 * time.Minute
+	timeout := daemonCheckTimeout(spec)
+	update := storage.AutomationRunUpdate{
+		Status:   storage.AutomationRunWaiting,
+		Deadline: daemonCheckQueueDeadline(time.Now(), timeout),
 	}
-	update := storage.AutomationRunUpdate{Status: storage.AutomationRunWaiting, Deadline: time.Now().Add(timeout)}
 	if err != nil {
 		update.Error = err.Error()
 	}
@@ -291,10 +346,11 @@ func (e *Engine) ChecksOutcome(ctx context.Context, run storage.AutomationRun) s
 	return storage.AutomationRunSucceeded
 }
 
-// ReopenForCheckRerun moves a finished check-backed automation run back to
-// waiting when one of its checks is rerun (for example via gs auto rerun,
-// gs check rerun, or AllowPatchsetSecrets), extending its deadline so
-// FinishIfDone settles the updated outcome once the rerun completes.
+// ReopenForCheckRerun moves a finished (or waiting) check-backed automation run
+// back to waiting with a fresh queue-wait deadline when one of its checks is
+// rerun or retried (for example via gs auto rerun, gs check rerun,
+// AllowPatchsetSecrets, or lost-runner recovery), so FinishIfDone settles the
+// updated outcome once the rerun completes.
 func (e *Engine) ReopenForCheckRerun(ctx context.Context, runID string) {
 	if e == nil || e.stores.Automations == nil || strings.TrimSpace(runID) == "" {
 		return
@@ -303,15 +359,14 @@ func (e *Engine) ReopenForCheckRerun(ctx context.Context, runID string) {
 	if err != nil || run == nil || !e.isDaemonBackedRun(ctx, *run) {
 		return
 	}
-	if !storage.AutomationRunFinal(run.Status) {
+	if !storage.AutomationRunFinal(run.Status) && run.Status != storage.AutomationRunWaiting {
 		return
 	}
-	timeout := 30 * time.Minute
 	var spec RunSpec
-	if json.Unmarshal(run.Spec, &spec) == nil && spec.Automation.Timeout > 0 {
-		timeout = spec.Automation.Timeout
-	}
+	_ = json.Unmarshal(run.Spec, &spec)
+	timeout := daemonCheckTimeout(spec)
 	_, _ = e.stores.Automations.UpdateAutomationRun(ctx, run.ID, []string{
+		storage.AutomationRunWaiting,
 		storage.AutomationRunFailed,
 		storage.AutomationRunErrored,
 		storage.AutomationRunTimedOut,
@@ -320,7 +375,42 @@ func (e *Engine) ReopenForCheckRerun(ctx context.Context, runID string) {
 	}, storage.AutomationRunUpdate{
 		Status:   storage.AutomationRunWaiting,
 		Error:    "",
-		Deadline: time.Now().Add(timeout),
+		Deadline: daemonCheckQueueDeadline(time.Now(), timeout),
+	})
+}
+
+// StartCheckExecution switches a waiting daemon-backed automation run from its
+// queue-wait deadline to its execution deadline (spec.Automation.Timeout +
+// DaemonCheckExecGrace) once a CI daemon starts executing its check. When other
+// open checks owned by the same run are still queued, the deadline is never
+// shortened below the existing queue deadline.
+func (e *Engine) StartCheckExecution(ctx context.Context, runID string) {
+	if e == nil || e.stores.Automations == nil || strings.TrimSpace(runID) == "" {
+		return
+	}
+	run, err := e.stores.Automations.GetAutomationRun(ctx, runID)
+	if err != nil || run == nil || run.Status != storage.AutomationRunWaiting || !e.isDaemonBackedRun(ctx, *run) {
+		return
+	}
+	var spec RunSpec
+	_ = json.Unmarshal(run.Spec, &spec)
+	deadline := time.Now().Add(daemonCheckTimeout(spec) + DaemonCheckExecGrace)
+	daemonID := ""
+	for _, check := range e.OpenChecks(ctx, *run) {
+		if check.GetStatus() == "running" && daemonID == "" && strings.TrimSpace(check.GetDaemonId()) != "" {
+			daemonID = strings.TrimSpace(check.GetDaemonId())
+		}
+		if check.GetStatus() == "queued" {
+			if !run.Deadline.IsZero() && run.Deadline.After(deadline) {
+				deadline = run.Deadline
+			}
+		}
+	}
+	_, _ = e.stores.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunWaiting}, storage.AutomationRunUpdate{
+		Status:         storage.AutomationRunWaiting,
+		Error:          run.Error,
+		Deadline:       deadline,
+		RunnerDaemonID: daemonID,
 	})
 }
 
@@ -344,6 +434,11 @@ func (e *Engine) FinishIfDone(ctx context.Context, runID string) {
 	}
 	outcome := e.ChecksOutcome(ctx, *run)
 	if !isOpen && outcome == run.Status {
+		return
+	}
+	// Preserve timed_out when settleExpired closes open checks as "errored";
+	// only re-settle a timed-out run if a subsequent check rerun passes.
+	if !isOpen && run.Status == storage.AutomationRunTimedOut && outcome != storage.AutomationRunSucceeded {
 		return
 	}
 	errMsg := run.Error
@@ -373,6 +468,15 @@ func (e *Engine) sendHTTP(ctx context.Context, queued storage.AutomationRun) {
 	}
 	run, err := e.stores.Automations.ClaimAutomationRun(ctx, queued.ID, RunLease)
 	if err != nil {
+		return
+	}
+	if err := e.ValidateSliceBindingForClaim(ctx, *run); err != nil {
+		if updated, uerr := e.stores.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunRunning}, storage.AutomationRunUpdate{
+			Status: storage.AutomationRunErrored,
+			Error:  err.Error(),
+		}); uerr == nil && updated != nil {
+			e.OnRunFinished(ctx, *updated)
+		}
 		return
 	}
 	waitForCallback := spec.Automation.Action.HTTP != nil && spec.Automation.Action.HTTP.WaitForCallback
@@ -629,9 +733,13 @@ func (e *Engine) settleExpired(ctx context.Context) {
 				e.OnRunFinished(ctx, *updated)
 			}
 		case storage.AutomationRunWaiting:
-			reason := "timed out waiting for callbacks"
+			reason := e.waitingTimeoutReason(ctx, run)
+			checkSummary := "the trigger run " + reason
+			if e.isDaemonBackedRun(ctx, run) {
+				checkSummary = reason
+			}
 			if updated, err := e.stores.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunWaiting}, storage.AutomationRunUpdate{Status: storage.AutomationRunTimedOut, Error: reason}); err == nil {
-				e.CloseChecks(ctx, *updated, "errored", "the trigger run "+reason)
+				e.CloseChecks(ctx, *updated, "errored", checkSummary)
 				if updated.Action == ActionSteps {
 					e.cancelPipelineChildren(ctx, updated.ID, reason)
 				}
@@ -639,6 +747,21 @@ func (e *Engine) settleExpired(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (e *Engine) waitingTimeoutReason(ctx context.Context, run storage.AutomationRun) string {
+	if e.isDaemonBackedRun(ctx, run) {
+		for _, check := range e.OpenChecks(ctx, run) {
+			if check.GetStatus() == "running" {
+				return "timed out waiting for CI check to finish"
+			}
+		}
+		return "timed out waiting in runner queue"
+	}
+	if run.Action == ActionSteps {
+		return "timed out waiting for pipeline steps to finish"
+	}
+	return "timed out waiting for callbacks"
 }
 
 // ResolveManual finds a manual-capable automation at the head of ref and
@@ -676,24 +799,212 @@ func (e *Engine) ResolveManual(ctx context.Context, account, triggerID, ref, def
 	return matches[0], headCommit, nil
 }
 
-// NewManualRun queues a run of one automation by hand, at the head of ref,
-// optionally about a changeset. With definitionTree set, the automation is
-// read from that tree (see ResolveManual).
-func (e *Engine) NewManualRun(ctx context.Context, account, triggerID, ref, changesetID, definitionTree string, inputs map[string]string, actor, triggeredBy, triggeredByKind string, envelope []byte) (*storage.AutomationRun, error) {
+// ManualRunCapabilities summarizes the fully resolved privileged execution
+// capabilities of an automation (including bound action.uses templates, agent
+// actions, daemon containers, and multi-step pipeline steps).
+type ManualRunCapabilities struct {
+	UsesSecrets    bool
+	RevealsSecrets bool
+	UsesSelfHosted bool
+	UsesAgent      bool
+	// UsesAgentWrites reports whether an agent action may mint a write-capable
+	// token (any role other than "reader").
+	UsesAgentWrites     bool
+	UsesDaemonContainer bool
+}
+
+// RequiresAdminForPreview reports whether executing this automation from an
+// unlanded changeset definition (--from-changeset) requires account-admin
+// authority.
+func (c ManualRunCapabilities) RequiresAdminForPreview() bool {
+	return c.UsesSecrets || c.RevealsSecrets || c.UsesSelfHosted || c.UsesAgent || c.UsesDaemonContainer
+}
+
+// EffectiveCapabilities derives the complete effective capability set of auto
+// at (headCommit, treeID), resolving any action.uses templates and inspecting
+// every step of a multi-step pipeline.
+func (e *Engine) EffectiveCapabilities(ctx context.Context, account, headCommit, treeID string, auto Automation, hasChangeset bool) (ManualRunCapabilities, error) {
+	var caps ManualRunCapabilities
+	if err := e.collectCapabilities(ctx, account, headCommit, treeID, auto, hasChangeset, &caps, 0); err != nil {
+		return ManualRunCapabilities{}, err
+	}
+	return caps, nil
+}
+
+func (e *Engine) collectCapabilities(ctx context.Context, account, headCommit, treeID string, auto Automation, hasChangeset bool, caps *ManualRunCapabilities, depth int) error {
+	if depth > 4 {
+		return fmt.Errorf("%w: template resolution depth exceeded", storage.ErrInvalid)
+	}
+	if len(auto.Secrets) > 0 || len(auto.SecretBindings) > 0 {
+		caps.UsesSecrets = true
+	}
+	if len(auto.Reveal) > 0 {
+		caps.RevealsSecrets = true
+	}
+	switch auto.Action.Kind {
+	case ActionBash:
+		if b := auto.Action.Bash; b != nil {
+			if b.HasRunsOn() {
+				caps.UsesSelfHosted = true
+			}
+			if b.UsesDaemonContainer() || b.HasContainer() || (hasChangeset && e != nil && e.launcher != nil && !e.HasCloudDispatcher()) {
+				caps.UsesDaemonContainer = true
+			}
+		}
+	case ActionAgent:
+		caps.UsesAgent = true
+		if ag := auto.Action.Agent; ag != nil {
+			if ag.HasRunsOn() {
+				caps.UsesSelfHosted = true
+			}
+			if !strings.EqualFold(strings.TrimSpace(ag.Role), "reader") {
+				caps.UsesAgentWrites = true
+			}
+		} else {
+			caps.UsesAgentWrites = true
+		}
+	case ActionUses:
+		if uses := auto.Action.Uses; uses != nil {
+			if len(uses.RunsOn) > 0 {
+				caps.UsesSelfHosted = true
+			}
+			if uses.Image != "" {
+				caps.UsesDaemonContainer = true
+			}
+			ref, err := ParseUsesRef(uses.Ref)
+			if err != nil {
+				return err
+			}
+			loaded, err := ResolveTemplate(ctx, e.opts.Tree, e.templates, account, headCommit, treeID, ref)
+			if err != nil {
+				return err
+			}
+			if err := e.collectCapabilities(ctx, account, loaded.CommitID, loaded.RootTreeID, loaded.Automation, hasChangeset, caps, depth+1); err != nil {
+				return err
+			}
+		}
+	case ActionSteps:
+		for _, step := range auto.Action.Steps {
+			stepAuto := Automation{
+				Secrets:        step.Secrets,
+				SecretBindings: step.SecretBindings,
+				Reveal:         step.Reveal,
+				Action:         step.Action,
+			}
+			if err := e.collectCapabilities(ctx, account, headCommit, treeID, stepAuto, hasChangeset, caps, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ManualRunRequest describes one manual automation invocation to plan and
+// authorize against an immutable resolved snapshot.
+type ManualRunRequest struct {
+	Account                 string
+	AutomationID            string
+	Ref                     string
+	ChangesetID             string
+	Changeset               *corev1.Changeset // Optional pre-fetched changeset (avoids TOCTOU re-reads)
+	DefinitionFromChangeset bool
+	DefinitionTree          string // Optional direct override (used by NewManualRun compatibility wrapper)
+	Inputs                  map[string]string
+}
+
+// ManualRunPlan is an immutable, single-resolution manual run plan: definition,
+// snapshot commit/tree, pinned changeset/patchset, bound template, validated
+// inputs, and effective capabilities are resolved once before authorization,
+// and EnqueueManualRun enqueues this exact plan without re-resolving.
+type ManualRunPlan struct {
+	Account            string
+	Ref                string
+	Match              Match
+	HeadCommit         string
+	TreeID             string
+	Changeset          *corev1.Changeset
+	ChangesetID        string
+	PatchsetID         string
+	CommitID           string
+	IsPreview          bool
+	PreviewChangesetID string
+	PreviewPatchsetID  string
+	ResolvedAutomation Automation
+	ValidatedInputs    map[string]string
+	TemplateID         string
+	TemplateFolder     string
+	TemplateCommitID   string
+	TemplateTreeID     string
+	Capabilities       ManualRunCapabilities
+	SliceBinding       *CompiledSliceBinding
+}
+
+// PrepareManualRun resolves the target changeset/patchset, definition tree,
+// templates, inputs, and full effective capabilities exactly once, returning an
+// immutable ManualRunPlan ready for authorization and EnqueueManualRun.
+func (e *Engine) PrepareManualRun(ctx context.Context, req ManualRunRequest) (*ManualRunPlan, error) {
+	account := strings.TrimSpace(req.Account)
+	triggerID := strings.TrimSpace(req.AutomationID)
+	ref := strings.TrimSpace(req.Ref)
 	if ref == "" {
 		ref = DefaultRef
 	}
-	info := &eventInfo{account: account, ref: ref, changesetID: changesetID}
-	if changesetID != "" {
-		cs, err := e.stores.Changesets.Get(ctx, changesetID)
+	changesetID := strings.TrimSpace(req.ChangesetID)
+	cs := req.Changeset
+	if cs != nil {
+		if changesetID == "" {
+			changesetID = strings.TrimSpace(cs.GetId())
+		}
+	} else if changesetID != "" {
+		var err error
+		cs, err = e.stores.Changesets.Get(ctx, changesetID)
 		if err != nil {
 			return nil, err
 		}
-		if cs.GetAuthoringSlice().GetAccount() != account {
-			return nil, fmt.Errorf("%w: changeset %s is not in account %s", storage.ErrInvalid, changesetID, account)
-		}
-		info.patchsetID, info.commitID = cs.GetCurrentPatchsetId(), cs.GetCommitId()
 	}
+
+	var (
+		patchsetID         string
+		commitID           string
+		definitionTree     = strings.TrimSpace(req.DefinitionTree)
+		isPreview          = definitionTree != ""
+		previewChangesetID string
+		previewPatchsetID  string
+	)
+	if cs != nil {
+		if !strings.EqualFold(strings.TrimSpace(cs.GetAuthoringSlice().GetAccount()), account) {
+			return nil, fmt.Errorf("%w: changeset %s is not in account %s", storage.ErrInvalid, cs.GetId(), account)
+		}
+		patchsetID = strings.TrimSpace(cs.GetCurrentPatchsetId())
+		commitID = strings.TrimSpace(cs.GetCommitId())
+		if req.DefinitionFromChangeset {
+			switch cs.GetStatus() {
+			case "submitted", "pending_publish", "abandoned":
+				return nil, fmt.Errorf("%w: changeset %s is %s; only an open changeset's definitions can be tried", storage.ErrConflict, storage.ShortChangesetID(cs.GetId()), cs.GetStatus())
+			}
+			if csTargetRef := strings.TrimSpace(cs.GetTargetRef()); csTargetRef != "" && csTargetRef != ref {
+				return nil, fmt.Errorf("%w: changeset %s targets %s, not %s", storage.ErrInvalid, storage.ShortChangesetID(cs.GetId()), csTargetRef, ref)
+			}
+			for _, ps := range cs.GetPatchsets() {
+				if ps.GetId() == patchsetID {
+					definitionTree = strings.TrimSpace(ps.GetResultTreeId())
+					previewPatchsetID = ps.GetId()
+					break
+				}
+			}
+			if definitionTree == "" {
+				return nil, fmt.Errorf("%w: changeset %s has no result tree for its current patchset", storage.ErrConflict, storage.ShortChangesetID(cs.GetId()))
+			}
+			isPreview = true
+			previewChangesetID = cs.GetId()
+		} else if isPreview {
+			previewChangesetID = cs.GetId()
+			previewPatchsetID = patchsetID
+		}
+	} else if req.DefinitionFromChangeset {
+		return nil, fmt.Errorf("%w: definition_from_changeset needs changeset_id", storage.ErrInvalid)
+	}
+
 	match, headCommit, err := e.ResolveManual(ctx, account, triggerID, ref, definitionTree)
 	if err != nil {
 		return nil, err
@@ -704,14 +1015,16 @@ func (e *Engine) NewManualRun(ctx context.Context, account, triggerID, ref, chan
 			return nil, err
 		}
 	}
+
+	resolvedAuto := match.Automation
 	var validatedInputs map[string]string
-	if match.Automation.Action.Kind == ActionUses {
-		// Caller-declared inputs plus unbound template inputs are validated by BindTemplate inside newRun.
-		validatedInputs = cloneStringMap(inputs)
+	templateID, templateFolder, templateCommitID, templateTreeID := "", "", "", ""
+	if match.Automation.Action.Kind == ActionUses && match.Automation.Action.Uses != nil {
+		callerInputs := cloneStringMap(req.Inputs)
 		if len(match.Automation.Inputs) > 0 {
 			callerSubset := map[string]string{}
 			for k := range match.Automation.Inputs {
-				if v, ok := inputs[k]; ok {
+				if v, ok := req.Inputs[k]; ok {
 					callerSubset[k] = v
 				}
 			}
@@ -719,24 +1032,126 @@ func (e *Engine) NewManualRun(ctx context.Context, account, triggerID, ref, chan
 			if err != nil {
 				return nil, fmt.Errorf("%w: %v", storage.ErrInvalid, err)
 			}
-			if validatedInputs == nil {
-				validatedInputs = map[string]string{}
+			if callerInputs == nil {
+				callerInputs = map[string]string{}
 			}
 			for k, v := range checked {
-				validatedInputs[k] = v
+				callerInputs[k] = v
 			}
 		}
+		usesRef, err := ParseUsesRef(match.Automation.Action.Uses.Ref)
+		if err != nil {
+			return nil, err
+		}
+		loaded, err := ResolveTemplate(ctx, e.opts.Tree, e.templates, account, headCommit, treeID, usesRef)
+		if err != nil {
+			return nil, err
+		}
+		bound, err := BindTemplate(match.Automation, account, loaded, callerInputs, nil)
+		if err != nil {
+			return nil, err
+		}
+		resolvedAuto = bound.Automation
+		validatedInputs = bound.Inputs
+		templateID = bound.TemplateID
+		templateFolder = bound.TemplateFolder
+		templateCommitID = bound.TemplateCommitID
+		templateTreeID = bound.TemplateTreeID
 	} else {
-		validatedInputs, err = ValidateInputs(match.Automation.Inputs, inputs)
+		validatedInputs, err = ValidateInputs(match.Automation.Inputs, req.Inputs)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", storage.ErrInvalid, err)
 		}
+	}
+
+	caps, err := e.EffectiveCapabilities(ctx, account, headCommit, treeID, resolvedAuto, changesetID != "")
+	if err != nil {
+		return nil, err
+	}
+	// Preserve caller-declared uses overrides (e.g. runs_on/image) in case
+	// template binding normalized them.
+	if match.Automation.Action.Kind == ActionUses && match.Automation.Action.Uses != nil {
+		if len(match.Automation.Action.Uses.RunsOn) > 0 {
+			caps.UsesSelfHosted = true
+		}
+		if match.Automation.Action.Uses.Image != "" {
+			caps.UsesDaemonContainer = true
+		}
+	}
+
+	var sliceBinding *CompiledSliceBinding
+	if strings.TrimSpace(resolvedAuto.Slice) != "" {
+		if !e.SliceWorkflowBindingsEnabled() {
+			return nil, fmt.Errorf("automation %q declares slice %q, but slice-bound workflows are disabled (GITSLICE_ENABLE_SLICE_WORKFLOW_BINDINGS=0): %w",
+				match.ID, resolvedAuto.Slice, storage.ErrConflict)
+		}
+		pinnedCommit := commitID
+		if pinnedCommit == "" {
+			pinnedCommit = headCommit
+		}
+		binding, berr := e.CompileSliceBinding(ctx, account, match.Folder, headCommit, treeID, pinnedCommit, resolvedAuto, changesetID != "")
+		if berr != nil {
+			return nil, berr
+		}
+		if gerr := e.CheckSliceBindingGrant(ctx, account, match.ID, match.Folder, binding); gerr != nil {
+			return nil, gerr
+		}
+		sliceBinding = binding
+	}
+
+	return &ManualRunPlan{
+		Account:            account,
+		Ref:                ref,
+		Match:              match,
+		HeadCommit:         headCommit,
+		TreeID:             treeID,
+		Changeset:          cs,
+		ChangesetID:        changesetID,
+		PatchsetID:         patchsetID,
+		CommitID:           commitID,
+		IsPreview:          isPreview,
+		PreviewChangesetID: previewChangesetID,
+		PreviewPatchsetID:  previewPatchsetID,
+		ResolvedAutomation: resolvedAuto,
+		ValidatedInputs:    validatedInputs,
+		TemplateID:         templateID,
+		TemplateFolder:     templateFolder,
+		TemplateCommitID:   templateCommitID,
+		TemplateTreeID:     templateTreeID,
+		Capabilities:       caps,
+		SliceBinding:       sliceBinding,
+	}, nil
+}
+
+// EnqueueManualRun enqueues the exact previously resolved and authorized
+// ManualRunPlan without re-resolving the changeset, patchset, ref head, or
+// templates.
+func (e *Engine) EnqueueManualRun(ctx context.Context, plan *ManualRunPlan, actor, triggeredBy, triggeredByKind string, envelope []byte) (*storage.AutomationRun, error) {
+	if plan == nil {
+		return nil, fmt.Errorf("%w: manual run plan is required", storage.ErrInvalid)
 	}
 	id, err := objectid.RandomID("evt_manual")
 	if err != nil {
 		return nil, err
 	}
-	run, err := e.newRun(ctx, info, match, EventManual, id, headCommit, treeID, envelope, 0, actor, triggeredBy, triggeredByKind, validatedInputs)
+	info := &eventInfo{
+		account:     plan.Account,
+		ref:         plan.Ref,
+		changesetID: plan.ChangesetID,
+		patchsetID:  plan.PatchsetID,
+		commitID:    plan.CommitID,
+	}
+	// Build the run using the already-bound ResolvedAutomation so newRun does
+	// not re-resolve action.uses templates.
+	resolvedMatch := plan.Match
+	resolvedMatch.Automation = plan.ResolvedAutomation
+	run, err := e.newRunWithResolvedTemplate(
+		info, resolvedMatch, EventManual, id, plan.HeadCommit, envelope, 0,
+		actor, triggeredBy, triggeredByKind, plan.ValidatedInputs,
+		plan.TemplateID, plan.TemplateFolder, plan.TemplateCommitID, plan.TemplateTreeID,
+		plan.IsPreview, plan.PreviewChangesetID, plan.PreviewPatchsetID,
+		plan.SliceBinding,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -748,39 +1163,133 @@ func (e *Engine) NewManualRun(ctx context.Context, account, triggerID, ref, chan
 		return nil, storage.ErrConflict
 	}
 	e.EnsureProjectedChecks(ctx, created[0])
-	if match.Automation.Concurrency == ConcurrencyCollapseQueued {
-		e.collapseQueued(ctx, account, match.ID, match.Automation.ConcurrencyGroup, created[0].ID)
+	e.notifyRunnerJobQueued(ctx, created[0])
+	if plan.ResolvedAutomation.Concurrency == ConcurrencyCollapseQueued {
+		e.collapseQueued(ctx, plan.Account, plan.Match.ID, created[0].ConcurrencyGroup, created[0].ID)
 	}
 	return &created[0], nil
 }
 
-// Rerun queues a finished run's trigger again for the same event, with the
-// definition it ran with.
+// NewManualRun queues a run of one automation by hand, at the head of ref,
+// optionally about a changeset. With definitionTree set, the automation is
+// read from that tree (see ResolveManual).
+func (e *Engine) NewManualRun(ctx context.Context, account, triggerID, ref, changesetID, definitionTree string, inputs map[string]string, actor, triggeredBy, triggeredByKind string, envelope []byte) (*storage.AutomationRun, error) {
+	plan, err := e.PrepareManualRun(ctx, ManualRunRequest{
+		Account:        account,
+		AutomationID:   triggerID,
+		Ref:            ref,
+		ChangesetID:    changesetID,
+		DefinitionTree: definitionTree,
+		Inputs:         inputs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return e.EnqueueManualRun(ctx, plan, actor, triggeredBy, triggeredByKind, envelope)
+}
+
+// RerunOptions captures the principal requesting a rerun so audit attribution
+// reflects the actual requester rather than the original run's actor.
+type RerunOptions struct {
+	ActorSubjectID  string
+	TriggeredBy     string
+	TriggeredByKind string
+}
+
+// Rerun queues a finished run's trigger again for the same event, preserving
+// the original run's actor when called internally (e.g. flake retry).
 func (e *Engine) Rerun(ctx context.Context, run storage.AutomationRun) (*storage.AutomationRun, error) {
+	return e.RerunWithActor(ctx, run, RerunOptions{
+		TriggeredBy:     run.TriggeredBy,
+		TriggeredByKind: run.TriggeredByKind,
+	})
+}
+
+// RerunWithActor queues a finished run again for the same event, recording
+// rerun_of and the actual requesting principal, using a unique rerun event ID
+// (no 200-row counter cap), and rejecting detached standalone pipeline-child
+// reruns.
+func (e *Engine) RerunWithActor(ctx context.Context, run storage.AutomationRun, opts RerunOptions) (*storage.AutomationRun, error) {
 	if !storage.AutomationRunFinal(run.Status) {
 		return nil, fmt.Errorf("%w: run %s has not finished", storage.ErrConflict, run.ID)
+	}
+	if strings.TrimSpace(run.ParentRunID) != "" {
+		return nil, fmt.Errorf("%w: cannot rerun pipeline step %s independently; rerun parent pipeline run %s instead", storage.ErrInvalid, run.ID, run.ParentRunID)
 	}
 	if run.Action == "" {
 		return nil, fmt.Errorf("%w: run %s is a triggers file that does not parse; fix it and push again", storage.ErrInvalid, run.ID)
 	}
 	base, _, _ := strings.Cut(run.EventID, ".rerun.")
-	runs, err := e.stores.Automations.ListAutomationRuns(ctx, storage.AutomationRunFilter{Account: run.Account, AutomationID: run.AutomationID, Limit: 200})
+	if len(base) > 180 {
+		sum := sha256.Sum256([]byte(base))
+		base = "evt_" + hex.EncodeToString(sum[:16])
+	}
+	suffix, err := objectid.RandomID("rr")
 	if err != nil {
 		return nil, err
 	}
-	n := 1
-	for _, other := range runs {
-		if strings.HasPrefix(other.EventID, base+".rerun.") {
-			n++
-		}
+
+	var spec RunSpec
+	_ = json.Unmarshal(run.Spec, &spec)
+	isPreview := IsPreviewRun(run, spec)
+
+	if (strings.TrimSpace(run.TargetSliceID) != "" || spec.SliceBinding != nil || strings.TrimSpace(spec.Automation.Slice) != "") && !e.SliceWorkflowBindingsEnabled() {
+		return nil, fmt.Errorf("cannot rerun slice-bound automation %q while slice-bound workflows are disabled (GITSLICE_ENABLE_SLICE_WORKFLOW_BINDINGS=0): %w",
+			run.AutomationID, storage.ErrConflict)
+	}
+	if err := e.ValidateSliceBindingForClaim(ctx, run); err != nil {
+		return nil, err
 	}
 	again := run
 	again.ID, again.Status, again.Error, again.Attempt, again.ResponseStatus, again.State = "", storage.AutomationRunQueued, "", 0, 0, nil
 	again.DetailsURL = ""
+	again.RunnerDaemonID = ""
 	again.Outputs = nil
+	again.Metrics = nil
 	again.ParentRunID, again.StepIndex, again.StepID = "", 0, ""
 	again.Deadline, again.LeaseUntil, again.StartedAt, again.FinishedAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
-	again.EventID = base + ".rerun." + strconv.Itoa(n)
+	again.RerunOf = run.ID
+	again.IsPreview = isPreview
+	if again.ConfigFile == "" {
+		again.ConfigFile = spec.ConfigFile
+	}
+	if strings.TrimSpace(opts.TriggeredBy) != "" {
+		again.TriggeredBy = strings.TrimSpace(opts.TriggeredBy)
+	}
+	if strings.TrimSpace(opts.TriggeredByKind) != "" {
+		again.TriggeredByKind = strings.TrimSpace(opts.TriggeredByKind)
+	}
+	again.EventID = base + ".rerun." + suffix
+
+	// Update payload sender & rerun_of so downstream scripts observe the actual
+	// requesting principal and rerun provenance.
+	if len(again.Payload) > 0 {
+		payloadMap := map[string]any{}
+		if json.Unmarshal(again.Payload, &payloadMap) == nil {
+			payloadMap["id"] = again.EventID
+			payloadMap["rerun_of"] = run.ID
+			if strings.TrimSpace(opts.ActorSubjectID) != "" || strings.TrimSpace(opts.TriggeredBy) != "" {
+				sender, _ := payloadMap["sender"].(map[string]any)
+				if sender == nil {
+					sender = map[string]any{}
+				}
+				if strings.TrimSpace(opts.TriggeredBy) != "" {
+					sender["username"] = strings.TrimSpace(opts.TriggeredBy)
+				}
+				if strings.TrimSpace(opts.TriggeredByKind) != "" {
+					sender["kind"] = strings.TrimSpace(opts.TriggeredByKind)
+				}
+				if strings.TrimSpace(opts.ActorSubjectID) != "" {
+					sender["subject_id"] = strings.TrimSpace(opts.ActorSubjectID)
+				}
+				payloadMap["sender"] = sender
+			}
+			if encoded, merr := json.Marshal(payloadMap); merr == nil {
+				again.Payload = encoded
+			}
+		}
+	}
+
 	created, err := e.stores.Automations.CreateAutomationRuns(ctx, []storage.AutomationRun{again})
 	if err != nil {
 		return nil, err
@@ -789,5 +1298,6 @@ func (e *Engine) Rerun(ctx context.Context, run storage.AutomationRun) (*storage
 		return nil, storage.ErrConflict
 	}
 	e.EnsureProjectedChecks(ctx, created[0])
+	e.notifyRunnerJobQueued(ctx, created[0])
 	return &created[0], nil
 }

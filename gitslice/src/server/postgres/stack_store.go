@@ -10,6 +10,7 @@ import (
 
 	"gitslice.io/gitslice/core/objectid"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/storage"
 )
 
 func (s *ChangesetStore) CreateStack(ctx context.Context, subjectID string, req *corev1.CreateStackRequest) (*corev1.ChangesetStack, error) {
@@ -37,14 +38,25 @@ func (s *ChangesetStore) CreateStack(ctx context.Context, subjectID string, req 
 		return nil, err
 	}
 	now := time.Now().UTC()
-	_, err = s.db.ExecContext(ctx, `
-		insert into changeset_stacks(
-			id, authoring_account, authoring_slice, authoring_slice_id, target_ref,
-			base_commit_id, title, status, created_by, created_at, updated_at
-		)
-		values ($1, $2, $3, $4, $5, $6, $7, 'open', $8, $9, $9)
-	`, id, req.AuthoringSlice.Account, req.AuthoringSlice.Slice, slice.Id, targetRef, baseCommitID, req.Title, subjectID, now)
-	if err != nil {
+	if err := execInTx(ctx, s.db, func(tx *sql.Tx) error {
+		accountExists, err := lockAndVerifyAccountTargetRefWithExistsTx(ctx, tx, s.db, req.AuthoringSlice.Account, targetRef)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			insert into changeset_stacks(
+				id, authoring_account, authoring_slice, authoring_slice_id, target_ref,
+				base_commit_id, title, status, created_by, created_at, updated_at
+			)
+			values ($1, $2, $3, $4, $5, $6, $7, 'open', $8, $9, $9)
+		`, id, req.AuthoringSlice.Account, req.AuthoringSlice.Slice, slice.Id, targetRef, baseCommitID, req.Title, subjectID, now); err != nil {
+			return err
+		}
+		if accountExists {
+			return recordAccountMutationTx(ctx, tx, req.AuthoringSlice.Account, targetRef, "stack_created", id)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return s.GetStack(ctx, id)
@@ -159,23 +171,39 @@ func (s *ChangesetStore) SetStackBaseCommit(ctx context.Context, stackID, baseCo
 	if stackID == "" || baseCommitID == "" {
 		return ErrInvalid
 	}
-	res, err := s.db.ExecContext(ctx, `
-		update changeset_stacks
-		set base_commit_id = $2,
-		    updated_at = now()
-		where id = $1
-	`, stackID, baseCommitID)
-	if err != nil {
-		return err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
+	var guardAccount string
+	if err := s.db.QueryRowContext(ctx, `select authoring_account from changeset_stacks where id = $1`, stackID).Scan(&guardAccount); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
+	} else if err != nil {
+		return err
 	}
-	return nil
+	return execInTx(ctx, s.db, func(tx *sql.Tx) error {
+		authoritativeRef, accountExists, err := lockAccountTargetRefTx(ctx, tx, s.db, guardAccount)
+		if err != nil {
+			return err
+		}
+		var targetRef string
+		if err := tx.QueryRowContext(ctx, `select target_ref from changeset_stacks where id = $1 for update`, stackID).Scan(&targetRef); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if accountExists && normalizeTargetRef(targetRef) != authoritativeRef {
+			return fmt.Errorf("%w: stack %s targets %s, account %q uses %s", storage.ErrAccountRefChanged, stackID, targetRef, guardAccount, authoritativeRef)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update changeset_stacks
+			set base_commit_id = $2,
+			    updated_at = now()
+			where id = $1
+		`, stackID, baseCommitID); err != nil {
+			return err
+		}
+		if accountExists {
+			return recordAccountMutationTx(ctx, tx, guardAccount, targetRef, "stack_base_updated", stackID)
+		}
+		return nil
+	})
 }
 
 func (s *ChangesetStore) SetStackStatus(ctx context.Context, stackID, stackStatus string) error {
@@ -184,33 +212,65 @@ func (s *ChangesetStore) SetStackStatus(ctx context.Context, stackID, stackStatu
 	if stackID == "" || stackStatus == "" {
 		return ErrInvalid
 	}
-	res, err := s.db.ExecContext(ctx, `
-		update changeset_stacks
-		set status = $2,
-		    updated_at = now()
-		where id = $1 and (status <> 'closed' or $2 = 'closed')
-	`, stackID, stackStatus)
-	if err != nil {
+	var guardAccount string
+	if err := s.db.QueryRowContext(ctx, `select authoring_account from changeset_stacks where id = $1`, stackID).Scan(&guardAccount); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
 		return err
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		var exists bool
-		if err := s.db.QueryRowContext(ctx, `select exists(select 1 from changeset_stacks where id = $1)`, stackID).Scan(&exists); err != nil {
+	return execInTx(ctx, s.db, func(tx *sql.Tx) error {
+		authoritativeRef, accountExists, err := lockAccountTargetRefTx(ctx, tx, s.db, guardAccount)
+		if err != nil {
 			return err
 		}
-		if !exists {
+		var targetRef, currentStatus string
+		if err := tx.QueryRowContext(ctx, `select target_ref, status from changeset_stacks where id = $1 for update`, stackID).Scan(&targetRef, &currentStatus); errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
+		} else if err != nil {
+			return err
 		}
-	}
-	return nil
+		if accountExists && normalizeTargetRef(targetRef) != authoritativeRef {
+			return fmt.Errorf("%w: stack %s targets %s, account %q uses %s", storage.ErrAccountRefChanged, stackID, targetRef, guardAccount, authoritativeRef)
+		}
+		if currentStatus == "closed" && stackStatus != "closed" {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `
+			update changeset_stacks
+			set status = $2,
+			    updated_at = now()
+			where id = $1
+		`, stackID, stackStatus); err != nil {
+			return err
+		}
+		if accountExists {
+			return recordAccountMutationTx(ctx, tx, guardAccount, targetRef, "stack_status_updated", stackID)
+		}
+		return nil
+	})
 }
 
 func (s *ChangesetStore) MoveStackEntry(ctx context.Context, req *corev1.MoveStackEntryRequest) (*corev1.ChangesetStack, error) {
+	var guardAccount string
+	if err := s.db.QueryRowContext(ctx, `select authoring_account from changeset_stacks where id = $1`, req.StackId).Scan(&guardAccount); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
+		return nil, err
+	}
 	if err := execInTx(ctx, s.db, func(tx *sql.Tx) error {
+		authoritativeRef, accountExists, err := lockAccountTargetRefTx(ctx, tx, s.db, guardAccount)
+		if err != nil {
+			return err
+		}
+		var targetRef string
+		if err := tx.QueryRowContext(ctx, `select target_ref from changeset_stacks where id = $1 for update`, req.StackId).Scan(&targetRef); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if accountExists && normalizeTargetRef(targetRef) != authoritativeRef {
+			return fmt.Errorf("%w: stack %s targets %s, account %q uses %s", storage.ErrAccountRefChanged, req.StackId, targetRef, guardAccount, authoritativeRef)
+		}
 		entry, status, err := lockStackEntryForMutationTx(ctx, tx, req.StackId, req.ChangesetId)
 		if err != nil {
 			return err
@@ -224,8 +284,13 @@ func (s *ChangesetStore) MoveStackEntry(ctx context.Context, req *corev1.MoveSta
 		if err := recomputeStackDisplayTx(ctx, tx, req.StackId); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `update changeset_stacks set updated_at = now() where id = $1`, req.StackId)
-		return err
+		if _, err := tx.ExecContext(ctx, `update changeset_stacks set updated_at = now() where id = $1`, req.StackId); err != nil {
+			return err
+		}
+		if accountExists {
+			return recordAccountMutationTx(ctx, tx, guardAccount, targetRef, "stack_entry_moved", req.ChangesetId)
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -236,7 +301,19 @@ func (s *ChangesetStore) ReparentStackEntry(ctx context.Context, req *corev1.Rep
 	sourceStackID := strings.TrimSpace(req.StackId)
 	changesetID := strings.TrimSpace(req.ChangesetId)
 	newParentID := strings.TrimSpace(req.NewParentChangesetId)
+	var guardAccount string
+	err := s.db.QueryRowContext(ctx, `select authoring_account from changeset_stacks where id = $1`, sourceStackID).Scan(&guardAccount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
 	resultStackID, err := inTx(ctx, s.db, func(tx *sql.Tx) (string, error) {
+		authoritativeRef, accountExists, err := lockAccountTargetRefTx(ctx, tx, s.db, guardAccount)
+		if err != nil {
+			return "", err
+		}
 		var hintedTargetStackID string
 		if newParentID != "" {
 			var parentStack sql.NullString
@@ -295,6 +372,9 @@ func (s *ChangesetStore) ReparentStackEntry(ctx context.Context, req *corev1.Rep
 			if err != nil {
 				return "", err
 			}
+		}
+		if accountExists && normalizeTargetRef(sourceMeta.TargetRef) != authoritativeRef {
+			return "", fmt.Errorf("%w: stack %s targets %s, account %q uses %s", storage.ErrAccountRefChanged, sourceMeta.ID, sourceMeta.TargetRef, guardAccount, authoritativeRef)
 		}
 
 		entry, status, err := lockStackEntryForMutationTx(ctx, tx, sourceStackID, changesetID)
@@ -491,6 +571,11 @@ func (s *ChangesetStore) ReparentStackEntry(ctx context.Context, req *corev1.Rep
 			if err := refreshStackRootAndActiveTx(ctx, tx, targetStackID, entry.ChangesetID); err != nil {
 				return "", err
 			}
+			if accountExists {
+				if err := recordAccountMutationTx(ctx, tx, guardAccount, sourceMeta.TargetRef, "stack_entry_reparented", entry.ChangesetID); err != nil {
+					return "", err
+				}
+			}
 			return targetStackID, nil
 		}
 
@@ -532,6 +617,11 @@ func (s *ChangesetStore) ReparentStackEntry(ctx context.Context, req *corev1.Rep
 		if err := refreshStackRootAndActiveTx(ctx, tx, sourceStackID, entry.ChangesetID); err != nil {
 			return "", err
 		}
+		if accountExists {
+			if err := recordAccountMutationTx(ctx, tx, guardAccount, sourceMeta.TargetRef, "stack_entry_reparented", entry.ChangesetID); err != nil {
+				return "", err
+			}
+		}
 		return sourceStackID, nil
 	})
 	if err != nil {
@@ -543,7 +633,19 @@ func (s *ChangesetStore) ReparentStackEntry(ctx context.Context, req *corev1.Rep
 func (s *ChangesetStore) DetachStackEntry(ctx context.Context, subjectID string, req *corev1.DetachStackEntryRequest) (*corev1.DetachStackEntryResponse, error) {
 	sourceID := strings.TrimSpace(req.StackId)
 	changesetID := strings.TrimSpace(req.ChangesetId)
+	var guardAccount string
+	err := s.db.QueryRowContext(ctx, `select authoring_account from changeset_stacks where id = $1`, sourceID).Scan(&guardAccount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
 	detachedID, err := inTx(ctx, s.db, func(tx *sql.Tx) (string, error) {
+		authoritativeRef, accountExists, err := lockAccountTargetRefTx(ctx, tx, s.db, guardAccount)
+		if err != nil {
+			return "", err
+		}
 		var source struct {
 			ID          string
 			Account     string
@@ -556,7 +658,7 @@ func (s *ChangesetStore) DetachStackEntry(ctx context.Context, subjectID string,
 			ActiveEntry sql.NullString
 			RootEntry   sql.NullString
 		}
-		err := tx.QueryRowContext(ctx, `
+		err = tx.QueryRowContext(ctx, `
 			select id, authoring_account, authoring_slice, authoring_slice_id,
 			       target_ref, base_commit_id, title, created_by,
 			       active_entry_changeset_id, root_entry_changeset_id
@@ -571,6 +673,9 @@ func (s *ChangesetStore) DetachStackEntry(ctx context.Context, subjectID string,
 		}
 		if err != nil {
 			return "", err
+		}
+		if accountExists && normalizeTargetRef(source.TargetRef) != authoritativeRef {
+			return "", fmt.Errorf("%w: stack %s targets %s, account %q uses %s", storage.ErrAccountRefChanged, source.ID, source.TargetRef, source.Account, authoritativeRef)
 		}
 		entries, err := stackEntriesForMutationTx(ctx, tx, sourceID)
 		if err != nil {
@@ -702,6 +807,11 @@ func (s *ChangesetStore) DetachStackEntry(ctx context.Context, subjectID string,
 		}
 		if err := recomputeStackDisplayTx(ctx, tx, detachedID); err != nil {
 			return "", err
+		}
+		if accountExists {
+			if err := recordAccountMutationTx(ctx, tx, guardAccount, source.TargetRef, "stack_entry_detached", detachedID); err != nil {
+				return "", err
+			}
 		}
 		return detachedID, nil
 	})

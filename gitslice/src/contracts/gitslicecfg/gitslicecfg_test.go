@@ -206,3 +206,94 @@ func TestCollectTouchedPathsExpandsCopyMoveAndDeleteGitsliceSubtrees(t *testing.
 		t.Fatalf("FirstGitslicePath(rename) = %q, want /acme/modern/.gitslice/hooks", got)
 	}
 }
+
+func TestUnifiedConfigHelpersAndEnvelope(t *testing.T) {
+	if !IsUnifiedConfigPath(".gitslice/config.yaml") || !IsUnifiedConfigPath("/acme/app/.gitslice/config.yaml") {
+		t.Fatal("IsUnifiedConfigPath failed on valid paths")
+	}
+	if IsUnifiedConfigPath(".gitslice/owners.yaml") || IsUnifiedConfigPath("config.yaml") || IsUnifiedConfigPath(".gitslice/sub/config.yaml") {
+		t.Fatal("IsUnifiedConfigPath matched invalid path")
+	}
+	if !IsAutomationSplitPath(".gitslice/automations/ci.yaml") || !IsAutomationSplitPath("/acme/app/.gitslice/automations/deploy.yml") {
+		t.Fatal("IsAutomationSplitPath failed on valid split paths")
+	}
+	if IsAutomationSplitPath(".gitslice/automations.yaml") || IsAutomationSplitPath(".gitslice/automations/sub/ci.yaml") || IsAutomationSplitPath(".gitslice/automations/ci.txt") {
+		t.Fatal("IsAutomationSplitPath matched invalid path")
+	}
+	if got := AutomationSplitDir("/acme/app/.gitslice/automations/ci.yaml"); got != "/acme/app" {
+		t.Fatalf("AutomationSplitDir = %q, want /acme/app", got)
+	}
+	if got := AutomationSplitName("/acme/app/.gitslice/automations/deploy.yml"); got != "deploy" {
+		t.Fatalf("AutomationSplitName = %q, want deploy", got)
+	}
+	if got := ConfigDir("/acme/app/.gitslice/config.yaml", ".gitslice/owners.yaml"); got != "/acme/app" {
+		t.Fatalf("ConfigDir(unified) = %q, want /acme/app", got)
+	}
+	if got := ConfigDir("/acme/app/.gitslice/automations/ci.yaml", "automations.yaml"); got != "/acme/app" {
+		t.Fatalf("ConfigDir(split) = %q, want /acme/app", got)
+	}
+
+	env, err := ParseUnifiedEnvelope([]byte("version: 1\nowners: []\nhooks: []\n"))
+	if err != nil {
+		t.Fatalf("ParseUnifiedEnvelope valid: %v", err)
+	}
+	if env.Version != 1 || env.Owners == nil || env.Hooks == nil || env.Merge != nil {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+	if _, err := ParseUnifiedEnvelope([]byte("version: 1\nunknown_section: true\n")); err == nil {
+		t.Fatal("expected unknown top-level key error")
+	}
+	if _, err := ParseUnifiedEnvelope([]byte("version: 2\n")); err == nil {
+		t.Fatal("expected version != 1 error")
+	}
+}
+
+func TestSectionResolverUnifiedOnly(t *testing.T) {
+	files := map[string]string{
+		"/acme/.gitslice/config.yaml":     "version: 1\nowners:\n  - unified-root\n",
+		"/acme/.gitslice/owners.yaml":     "version: 1\nlegacy-root-ignored",
+		"/acme/app/.gitslice/config.yaml": "version: 1\nowners:\n  - unified-app\n",
+		"/acme/app/.gitslice/owners.yaml": "version: 1\nlegacy-app-ignored",
+		"/acme/sub/.gitslice/config.yaml": "version: 1\nhooks: []\n",
+		"/acme/sub/.gitslice/owners.yaml": "version: 1\nlegacy-sub-ignored",
+	}
+	read := func(_ context.Context, _, p string) ([]byte, bool, error) {
+		v, ok := files[p]
+		return []byte(v), ok, nil
+	}
+	parseUnified := func(dir string, data []byte) (string, bool, error) {
+		env, err := ParseUnifiedEnvelope(data)
+		if err != nil {
+			return "", false, err
+		}
+		if env.Owners == nil {
+			return "", false, nil
+		}
+		return dir + ":unified", true, nil
+	}
+
+	r := NewSectionResolver(read, parseUnified)
+
+	// Unified config.yaml resolves in the same directory.
+	cfgPath, val, ok, err := r.Nearest(context.Background(), "t1", "acme", "/acme/app/api/x.go")
+	if err != nil || !ok || cfgPath != "/acme/app/.gitslice/config.yaml" || val != "/acme/app:unified" {
+		t.Fatalf("app unified = (%q, %q, %v, %v)", cfgPath, val, ok, err)
+	}
+
+	// Directory with config.yaml missing owners ignores legacy owners.yaml and walks up to /acme/.gitslice/config.yaml.
+	cfgPath, val, ok, err = r.Nearest(context.Background(), "t1", "acme", "/acme/sub/x.go")
+	if err != nil || !ok || cfgPath != "/acme/.gitslice/config.yaml" || val != "/acme:unified" {
+		t.Fatalf("sub walk-up = (%q, %q, %v, %v)", cfgPath, val, ok, err)
+	}
+
+	// Legacy-only directory without any ancestor config.yaml resolves nothing.
+	legacyOnly := NewSectionResolver(func(_ context.Context, _, p string) ([]byte, bool, error) {
+		if p == "/acme/.gitslice/owners.yaml" {
+			return []byte("version: 1\n"), true, nil
+		}
+		return nil, false, nil
+	}, parseUnified)
+	if cfgPath, val, ok, err := legacyOnly.Nearest(context.Background(), "t1", "acme", "/acme/other/x.go"); err != nil || ok || cfgPath != "" || val != "" {
+		t.Fatalf("legacy-only = (%q, %q, %v, %v), want not found", cfgPath, val, ok, err)
+	}
+}

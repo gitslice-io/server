@@ -37,6 +37,8 @@ const (
 	RepositoryService_BeginGitImport_FullMethodName            = "/gitslice.core.v1.RepositoryService/BeginGitImport"
 	RepositoryService_ImportGitCommitBatch_FullMethodName      = "/gitslice.core.v1.RepositoryService/ImportGitCommitBatch"
 	RepositoryService_CompleteGitImport_FullMethodName         = "/gitslice.core.v1.RepositoryService/CompleteGitImport"
+	RepositoryService_GetGitImportStatus_FullMethodName        = "/gitslice.core.v1.RepositoryService/GetGitImportStatus"
+	RepositoryService_CompareAndSwapFile_FullMethodName        = "/gitslice.core.v1.RepositoryService/CompareAndSwapFile"
 )
 
 // RepositoryServiceClient is the client API for RepositoryService service.
@@ -87,6 +89,13 @@ type RepositoryServiceClient interface {
 	// CompleteGitImport finalizes a client-driven Git import session and drains
 	// derived indexes so imported history is queryable immediately.
 	CompleteGitImport(ctx context.Context, in *CompleteGitImportRequest, opts ...grpc.CallOption) (*CompleteGitImportResponse, error)
+	// GetGitImportStatus returns read-only Git import status and provenance for a
+	// mount path or slice without creating or mutating any import records.
+	GetGitImportStatus(ctx context.Context, in *GetGitImportStatusRequest, opts ...grpc.CallOption) (*GetGitImportStatusResponse, error)
+	// CompareAndSwapFile atomically commits a single-file update when the file's
+	// current blob_id at the slice's target ref matches expected_blob_id (or
+	// when expected_blob_id is empty and the file does not yet exist).
+	CompareAndSwapFile(ctx context.Context, in *CompareAndSwapFileRequest, opts ...grpc.CallOption) (*CompareAndSwapFileResponse, error)
 }
 
 type repositoryServiceClient struct {
@@ -305,6 +314,24 @@ func (c *repositoryServiceClient) CompleteGitImport(ctx context.Context, in *Com
 	return out, nil
 }
 
+func (c *repositoryServiceClient) GetGitImportStatus(ctx context.Context, in *GetGitImportStatusRequest, opts ...grpc.CallOption) (*GetGitImportStatusResponse, error) {
+	out := new(GetGitImportStatusResponse)
+	err := c.cc.Invoke(ctx, RepositoryService_GetGitImportStatus_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *repositoryServiceClient) CompareAndSwapFile(ctx context.Context, in *CompareAndSwapFileRequest, opts ...grpc.CallOption) (*CompareAndSwapFileResponse, error) {
+	out := new(CompareAndSwapFileResponse)
+	err := c.cc.Invoke(ctx, RepositoryService_CompareAndSwapFile_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RepositoryServiceServer is the server API for RepositoryService service.
 // All implementations should embed UnimplementedRepositoryServiceServer
 // for forward compatibility
@@ -353,6 +380,13 @@ type RepositoryServiceServer interface {
 	// CompleteGitImport finalizes a client-driven Git import session and drains
 	// derived indexes so imported history is queryable immediately.
 	CompleteGitImport(context.Context, *CompleteGitImportRequest) (*CompleteGitImportResponse, error)
+	// GetGitImportStatus returns read-only Git import status and provenance for a
+	// mount path or slice without creating or mutating any import records.
+	GetGitImportStatus(context.Context, *GetGitImportStatusRequest) (*GetGitImportStatusResponse, error)
+	// CompareAndSwapFile atomically commits a single-file update when the file's
+	// current blob_id at the slice's target ref matches expected_blob_id (or
+	// when expected_blob_id is empty and the file does not yet exist).
+	CompareAndSwapFile(context.Context, *CompareAndSwapFileRequest) (*CompareAndSwapFileResponse, error)
 }
 
 // UnimplementedRepositoryServiceServer should be embedded to have forward compatible implementations.
@@ -412,6 +446,12 @@ func (UnimplementedRepositoryServiceServer) ImportGitCommitBatch(context.Context
 }
 func (UnimplementedRepositoryServiceServer) CompleteGitImport(context.Context, *CompleteGitImportRequest) (*CompleteGitImportResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CompleteGitImport not implemented")
+}
+func (UnimplementedRepositoryServiceServer) GetGitImportStatus(context.Context, *GetGitImportStatusRequest) (*GetGitImportStatusResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetGitImportStatus not implemented")
+}
+func (UnimplementedRepositoryServiceServer) CompareAndSwapFile(context.Context, *CompareAndSwapFileRequest) (*CompareAndSwapFileResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CompareAndSwapFile not implemented")
 }
 
 // UnsafeRepositoryServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -755,6 +795,42 @@ func _RepositoryService_CompleteGitImport_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RepositoryService_GetGitImportStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetGitImportStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RepositoryServiceServer).GetGitImportStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RepositoryService_GetGitImportStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RepositoryServiceServer).GetGitImportStatus(ctx, req.(*GetGitImportStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RepositoryService_CompareAndSwapFile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompareAndSwapFileRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RepositoryServiceServer).CompareAndSwapFile(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RepositoryService_CompareAndSwapFile_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RepositoryServiceServer).CompareAndSwapFile(ctx, req.(*CompareAndSwapFileRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RepositoryService_ServiceDesc is the grpc.ServiceDesc for RepositoryService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -825,6 +901,14 @@ var RepositoryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CompleteGitImport",
 			Handler:    _RepositoryService_CompleteGitImport_Handler,
+		},
+		{
+			MethodName: "GetGitImportStatus",
+			Handler:    _RepositoryService_GetGitImportStatus_Handler,
+		},
+		{
+			MethodName: "CompareAndSwapFile",
+			Handler:    _RepositoryService_CompareAndSwapFile_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

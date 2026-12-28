@@ -82,6 +82,23 @@ func (s *RunnerService) ListRunners(ctx context.Context, req *corev1.ListDaemons
 			}
 		}
 	}
+	// When for_account is requested by an owner/admin of that account, also
+	// include cross-account daemons exposed to the account's slices or enrolled
+	// in its CI pools so `gs runner status --account <org>` shows the full picture.
+	if forAccount := strings.ToLower(strings.TrimSpace(req.GetForAccount())); forAccount != "" {
+		chooses, err := canAuthorizeAccount(ctx, s.Auth, subjectID, forAccount, authz.ActionAdmin)
+		if err != nil {
+			return nil, err
+		}
+		if chooses {
+			for _, d := range accountAssociatedDaemons(ctx, forAccount, s.Agents, s.Slices) {
+				if !seen[d.Id] {
+					seen[d.Id] = true
+					daemons = append(daemons, d)
+				}
+			}
+		}
+	}
 	sort.SliceStable(daemons, func(i, j int) bool { return daemons[i].CreatedAt < daemons[j].CreatedAt })
 	if err := s.attachCISlices(ctx, subjectID, daemons); err != nil {
 		return nil, err
@@ -192,6 +209,10 @@ func (s *RunnerService) ExposeRunner(ctx context.Context, req *corev1.ExposeDaem
 	if err := s.Agents.ExposeDaemon(ctx, daemon.Id, slice.Id, subjectID); err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyRunnerUpdated(ctx, daemon.GetAccount(), daemon.GetId())
+	if slice != nil && slice.GetRef() != nil && !strings.EqualFold(slice.GetRef().GetAccount(), daemon.GetAccount()) {
+		s.notifyRunnerUpdated(ctx, slice.GetRef().GetAccount(), daemon.GetId())
+	}
 	return s.daemonForManager(ctx, subjectID, daemon, mine)
 }
 
@@ -216,6 +237,10 @@ func (s *RunnerService) UnexposeRunner(ctx context.Context, req *corev1.Unexpose
 	}
 	if err := s.Agents.UnexposeDaemon(ctx, daemon.Id, slice.Id); err != nil {
 		return nil, grpcError(err)
+	}
+	s.notifyRunnerUpdated(ctx, daemon.GetAccount(), daemon.GetId())
+	if slice != nil && slice.GetRef() != nil && !strings.EqualFold(slice.GetRef().GetAccount(), daemon.GetAccount()) {
+		s.notifyRunnerUpdated(ctx, slice.GetRef().GetAccount(), daemon.GetId())
 	}
 	return s.daemonForManager(ctx, subjectID, daemon, mine)
 }
@@ -261,10 +286,16 @@ func (s *RunnerService) SetRunnerLabels(ctx context.Context, req *corev1.SetDaem
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(daemon.GetAccount()) != "" {
+		if err := authorizeAccount(ctx, s.Auth, subjectID, daemon.GetAccount(), authz.ActionAdmin); err != nil {
+			return nil, err
+		}
+	}
 	updated, err := s.Agents.SetDaemonLabels(ctx, daemon.Id, labels)
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyRunnerUpdated(ctx, updated.GetAccount(), updated.GetId())
 	return s.daemonForManager(ctx, subjectID, updated, mine)
 }
 
@@ -316,6 +347,11 @@ func (s *RunnerService) RenameRunner(ctx context.Context, req *corev1.RenameDaem
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(daemon.GetAccount()) != "" {
+		if err := authorizeAccount(ctx, s.Auth, subjectID, daemon.GetAccount(), authz.ActionAdmin); err != nil {
+			return nil, err
+		}
+	}
 	renamed, err := s.Agents.RenameDaemon(ctx, daemon.Id, name)
 	switch {
 	case errors.Is(err, storage.ErrConflict):
@@ -323,6 +359,7 @@ func (s *RunnerService) RenameRunner(ctx context.Context, req *corev1.RenameDaem
 	case err != nil:
 		return nil, grpcError(err)
 	}
+	s.notifyRunnerUpdated(ctx, renamed.GetAccount(), renamed.GetId())
 	return s.daemonForManager(ctx, subjectID, renamed, mine)
 }
 

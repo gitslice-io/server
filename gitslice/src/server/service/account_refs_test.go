@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/authctx"
+	"gitslice.io/gitslice/server/internal/automations"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -208,16 +210,39 @@ func TestPerAccountRefsIsolationLegacyCompatAndGetRefAuth(t *testing.T) {
 		}
 	}
 
-	// Once Alice creates a public slice, anonymous readers may read refs/accounts/alice/main.
+	// Once Alice creates a public slice, anonymous readers may read refs/accounts/alice/main
+	// directly, via GetRef(slice/account), or via ResolveSlice's target_ref + head_commit_id.
+	pubSliceRef := &corev1.SliceRef{Account: "alice", Slice: "public-lib"}
 	if _, err := handlers.Slice.CreateSlice(aliceCtx, &corev1.CreateSliceRequest{
-		Ref:           &corev1.SliceRef{Account: "alice", Slice: "public-lib"},
+		Ref:           pubSliceRef,
 		IncludedPaths: []string{"/alice/public-lib"},
 		Visibility:    "public",
 	}); err != nil {
 		t.Fatalf("CreateSlice(alice/public-lib): %v", err)
 	}
-	if _, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{RefName: aliceRefName}); err != nil {
-		t.Fatalf("Anon GetRef(%s) with public slice failed: %v", aliceRefName, err)
+	pubResolved, err := handlers.Slice.ResolveSlice(ctx, &corev1.ResolveSliceRequest{Ref: pubSliceRef})
+	if err != nil {
+		t.Fatalf("Anon ResolveSlice(alice/public-lib): %v", err)
+	}
+	if pubResolved.GetTargetRef() != aliceRefName || pubResolved.GetHeadCommitId() == "" {
+		t.Fatalf("ResolveSlice returned target_ref=%q head_commit_id=%q, want %q and non-empty commit", pubResolved.GetTargetRef(), pubResolved.GetHeadCommitId(), aliceRefName)
+	}
+	if gotRef, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{RefName: aliceRefName}); err != nil || gotRef.GetCommitId() != pubResolved.GetHeadCommitId() {
+		t.Fatalf("Anon GetRef(%s) = (%+v, %v), want commit %q", aliceRefName, gotRef, err, pubResolved.GetHeadCommitId())
+	}
+	if gotRef, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{Slice: pubSliceRef}); err != nil || gotRef.GetName() != aliceRefName || gotRef.GetCommitId() != pubResolved.GetHeadCommitId() {
+		t.Fatalf("Anon GetRef(slice=alice/public-lib) = (%+v, %v), want %q@%q", gotRef, err, aliceRefName, pubResolved.GetHeadCommitId())
+	}
+	if gotRef, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{Account: "alice"}); err != nil || gotRef.GetName() != aliceRefName || gotRef.GetCommitId() != pubResolved.GetHeadCommitId() {
+		t.Fatalf("Anon GetRef(account=alice) = (%+v, %v), want %q@%q", gotRef, err, aliceRefName, pubResolved.GetHeadCommitId())
+	}
+	// Private account Bobby has no public slices -> anonymous GetRef(account=bobby) returns Unauthenticated,
+	// and another user (Alice) receives PermissionDenied.
+	if _, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{Account: "bobby"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("Anon GetRef(account=bobby) err = %v, want Unauthenticated", err)
+	}
+	if _, err := handlers.Repository.GetRef(aliceCtx, &corev1.GetRefRequest{Account: "bobby"}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("Alice GetRef(account=bobby) err = %v, want PermissionDenied", err)
 	}
 }
 
@@ -420,5 +445,178 @@ func TestCrossAccountCopyPathAcrossPerAccountRefs(t *testing.T) {
 	aliceHeadAfter, err := handlers.Repository.GetRef(aliceCtx, &corev1.GetRefRequest{RefName: storage.AccountMainRef("alice")})
 	if err != nil || aliceHeadAfter.CommitId != aliceC2 {
 		t.Fatalf("alice head moved to %v, want %s", aliceHeadAfter, aliceC2)
+	}
+}
+
+func TestAnonymousPublicSliceReadSequenceOnPerAccountRef(t *testing.T) {
+	mem, handlers := newMemoryHandlers()
+	mem.SetPerAccountRefs(true)
+
+	ctx := context.Background()
+	ownerID, err := mem.Auth.EnsureExternalSubject(ctx, storage.ProviderClerk, "clerk_arvoredo", "arvoredo@example.com")
+	if err != nil {
+		t.Fatalf("EnsureExternalSubject: %v", err)
+	}
+	ownerCtx := authctx.WithSubjectID(ctx, ownerID)
+	if _, err := mem.Auth.ChooseUsername(ctx, ownerID, "arvoredo"); err != nil {
+		t.Fatalf("ChooseUsername: %v", err)
+	}
+
+	pubSlice := &corev1.SliceRef{Account: "arvoredo", Slice: "showcase"}
+	if _, err := handlers.Slice.CreateSlice(ownerCtx, &corev1.CreateSliceRequest{
+		Ref:           pubSlice,
+		IncludedPaths: []string{"/arvoredo/showcase"},
+		Visibility:    "public",
+	}); err != nil {
+		t.Fatalf("CreateSlice(arvoredo/showcase): %v", err)
+	}
+
+	acctRefName := storage.AccountMainRef("arvoredo")
+	refBefore, err := handlers.Repository.GetRef(ownerCtx, &corev1.GetRefRequest{RefName: acctRefName})
+	if err != nil {
+		t.Fatalf("GetRef(%s): %v", acctRefName, err)
+	}
+
+	c1 := refBefore.CommitId
+	for _, f := range []struct {
+		path    string
+		content string
+	}{
+		{"/arvoredo/showcase/Encaixe-A4.html", "<html><body>Encaixe</body></html>\n"},
+		{"/arvoredo/showcase/README.md", "# Arvoredo Showcase\n\nPublic files rendered from account ref.\n"},
+		{"/arvoredo/showcase/Leia-me.txt", "Instrucoes\n"},
+	} {
+		_, next := landFileOnSlice(t, ownerCtx, mem.Changesets, handlers, pubSlice, acctRefName, c1, f.path, f.content, "add "+f.path)
+		c1 = next
+	}
+
+	// Exact anonymous browser read sequence: ResolveSlice + GetRef({ Slice }) -> ListDirectory -> RenderFile.
+	resolved, err := handlers.Slice.ResolveSlice(ctx, &corev1.ResolveSliceRequest{Ref: pubSlice})
+	if err != nil {
+		t.Fatalf("Anon ResolveSlice: %v", err)
+	}
+	if resolved.GetTargetRef() != acctRefName || resolved.GetHeadCommitId() != c1 {
+		t.Fatalf("ResolveSlice target_ref=%q head=%q, want %q@%q", resolved.GetTargetRef(), resolved.GetHeadCommitId(), acctRefName, c1)
+	}
+	gotRef, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{Slice: pubSlice})
+	if err != nil {
+		t.Fatalf("Anon GetRef({Slice}): %v", err)
+	}
+	if gotRef.GetName() != acctRefName || gotRef.GetCommitId() != c1 {
+		t.Fatalf("Anon GetRef({Slice}) = %q@%q, want %q@%q", gotRef.GetName(), gotRef.GetCommitId(), acctRefName, c1)
+	}
+
+	dir, err := handlers.Repository.ListDirectory(ctx, &corev1.ListDirectoryRequest{
+		Slice:    pubSlice,
+		CommitId: gotRef.GetCommitId(),
+		Path:     "/arvoredo/showcase",
+	})
+	if err != nil {
+		t.Fatalf("Anon ListDirectory at account head: %v", err)
+	}
+	gotNames := make(map[string]bool, len(dir.GetEntries()))
+	for _, e := range dir.GetEntries() {
+		gotNames[e.GetName()] = true
+	}
+	for _, want := range []string{"Encaixe-A4.html", "README.md", "Leia-me.txt"} {
+		if !gotNames[want] {
+			t.Fatalf("Anon ListDirectory missing %q; got %+v", want, gotNames)
+		}
+	}
+
+	rendered, err := handlers.Repository.RenderFile(ctx, &corev1.RenderFileRequest{
+		Slice:    pubSlice,
+		CommitId: gotRef.GetCommitId(),
+		Path:     "/arvoredo/showcase/README.md",
+	})
+	if err != nil {
+		t.Fatalf("Anon RenderFile(README.md): %v", err)
+	}
+	if !strings.Contains(rendered.GetHtml(), "Arvoredo Showcase") {
+		t.Fatalf("RenderFile HTML missing expected title: %q", rendered.GetHtml())
+	}
+
+	// Contrast: reading at refs/global/main would NOT contain /arvoredo/showcase.
+	globalRef, err := handlers.Repository.GetRef(ctx, &corev1.GetRefRequest{RefName: storage.DefaultTargetRef})
+	if err != nil {
+		t.Fatalf("GetRef(global): %v", err)
+	}
+	if globalRef.GetCommitId() == c1 {
+		t.Fatalf("expected global ref %q to differ from account ref head %q", globalRef.GetCommitId(), c1)
+	}
+	if _, err := handlers.Repository.ListDirectory(ctx, &corev1.ListDirectoryRequest{
+		Slice:    pubSlice,
+		CommitId: globalRef.GetCommitId(),
+		Path:     "/arvoredo/showcase",
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("ListDirectory at refs/global/main err = %v, want NotFound", err)
+	}
+}
+
+func TestPerAccountRefsLandQueueTemplatesAndRequiredChecks(t *testing.T) {
+	mem, handlers := newMemoryHandlers()
+	defer func() { _ = handlers.LandQueue.Close(context.Background()) }()
+	mem.SetPerAccountRefs(true)
+
+	ctx := context.Background()
+	aliceID, err := mem.Auth.EnsureExternalSubject(ctx, storage.ProviderClerk, "clerk_alice_p1", "alice-p1@example.com")
+	if err != nil {
+		t.Fatalf("EnsureExternalSubject: %v", err)
+	}
+	aliceCtx := authctx.WithSubjectID(ctx, aliceID)
+	if _, err := mem.Auth.ChooseUsername(ctx, aliceID, "alice"); err != nil {
+		t.Fatalf("ChooseUsername: %v", err)
+	}
+
+	acctRef := storage.AccountMainRef("alice")
+	aliceSlice := &corev1.SliceRef{Account: "alice", Slice: "home"}
+	headBefore, err := handlers.Repository.GetRef(aliceCtx, &corev1.GetRefRequest{Slice: aliceSlice})
+	if err != nil {
+		t.Fatalf("GetRef(alice/home): %v", err)
+	}
+	if headBefore.GetName() != acctRef {
+		t.Fatalf("GetRef name = %q, want %q", headBefore.GetName(), acctRef)
+	}
+
+	// Land a folder config with a required check scoped specifically to refs/accounts/alice/main.
+	configYAML := "version: 1\nautomations:\n  build:\n    on: [changeset.created]\n    refs: [" + acctRef + "]\n    checks: [build]\n    required: true\n    action:\n      worker: ci.js\n"
+	_, headAfter := landFileOnSlice(t, aliceCtx, mem.Changesets, handlers, aliceSlice, "", headBefore.GetCommitId(), "/alice/app/.gitslice/config.yaml", configYAML, "add alice folder config")
+
+	// 1. sliceTemplateLookup with empty callerRootTreeID must resolve refs/accounts/alice/main, not refs/global/main.
+	lookup := &sliceTemplateLookup{
+		Repository: mem.Repository,
+		Slices:     mem.Slices,
+		Auth:       mem.Auth,
+	}
+	resolvedTree, err := lookup.ResolveTemplateTree(ctx, "alice", "", "", automations.UsesRef{
+		Raw:     "/alice/app",
+		Account: "alice",
+		Folder:  "/alice/app",
+	})
+	if err != nil {
+		t.Fatalf("ResolveTemplateTree: %v", err)
+	}
+	if resolvedTree.ResolvedRef != acctRef || resolvedTree.CommitID != headAfter {
+		t.Fatalf("ResolveTemplateTree = (%q @ %q), want (%q @ %q)", resolvedTree.ResolvedRef, resolvedTree.CommitID, acctRef, headAfter)
+	}
+
+	// 2. folderRequiredChecksForPaths must resolve refs/accounts/alice/main for account "alice".
+	required, err := handlers.Changeset.folderRequiredChecksForPaths(ctx, "alice", headAfter, []string{"/alice/app/main.go"})
+	if err != nil {
+		t.Fatalf("folderRequiredChecksForPaths: %v", err)
+	}
+	if len(required) != 1 || required[0] != "app/build" {
+		t.Fatalf("folderRequiredChecksForPaths = %v, want [app/build]", required)
+	}
+
+	// 3. ListLandQueue with empty TargetRef must resolve refs/accounts/alice/main.
+	listed, err := handlers.Changeset.ListLandQueue(aliceCtx, &corev1.ListLandQueueRequest{
+		Slice: aliceSlice,
+	})
+	if err != nil {
+		t.Fatalf("ListLandQueue: %v", err)
+	}
+	if listed.GetTargetRef() != acctRef {
+		t.Fatalf("ListLandQueue TargetRef = %q, want %q", listed.GetTargetRef(), acctRef)
 	}
 }

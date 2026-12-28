@@ -34,9 +34,19 @@ const (
 	ChangesetService_HandoffChangeset_FullMethodName            = "/gitslice.core.v1.ChangesetService/HandoffChangeset"
 	ChangesetService_CopyPath_FullMethodName                    = "/gitslice.core.v1.ChangesetService/CopyPath"
 	ChangesetService_MovePath_FullMethodName                    = "/gitslice.core.v1.ChangesetService/MovePath"
-	ChangesetService_CreatePathIntent_FullMethodName            = "/gitslice.core.v1.ChangesetService/CreatePathIntent"
-	ChangesetService_ListPathIntents_FullMethodName             = "/gitslice.core.v1.ChangesetService/ListPathIntents"
-	ChangesetService_DeletePathIntent_FullMethodName            = "/gitslice.core.v1.ChangesetService/DeletePathIntent"
+	ChangesetService_EnqueueLand_FullMethodName                 = "/gitslice.core.v1.ChangesetService/EnqueueLand"
+	ChangesetService_GetLandStatus_FullMethodName               = "/gitslice.core.v1.ChangesetService/GetLandStatus"
+	ChangesetService_ListLandQueue_FullMethodName               = "/gitslice.core.v1.ChangesetService/ListLandQueue"
+	ChangesetService_CancelLand_FullMethodName                  = "/gitslice.core.v1.ChangesetService/CancelLand"
+	ChangesetService_AttachPatchsetConversation_FullMethodName  = "/gitslice.core.v1.ChangesetService/AttachPatchsetConversation"
+	ChangesetService_GetPatchsetConversation_FullMethodName     = "/gitslice.core.v1.ChangesetService/GetPatchsetConversation"
+	ChangesetService_DeletePatchsetConversation_FullMethodName  = "/gitslice.core.v1.ChangesetService/DeletePatchsetConversation"
+	ChangesetService_ListReviewThreads_FullMethodName           = "/gitslice.core.v1.ChangesetService/ListReviewThreads"
+	ChangesetService_CreateReviewThread_FullMethodName          = "/gitslice.core.v1.ChangesetService/CreateReviewThread"
+	ChangesetService_ReplyReviewThread_FullMethodName           = "/gitslice.core.v1.ChangesetService/ReplyReviewThread"
+	ChangesetService_SetReviewThreadStatus_FullMethodName       = "/gitslice.core.v1.ChangesetService/SetReviewThreadStatus"
+	ChangesetService_SubmitChangesetReview_FullMethodName       = "/gitslice.core.v1.ChangesetService/SubmitChangesetReview"
+	ChangesetService_ListChangesetReviews_FullMethodName        = "/gitslice.core.v1.ChangesetService/ListChangesetReviews"
 )
 
 // ChangesetServiceClient is the client API for ChangesetService service.
@@ -66,9 +76,33 @@ type ChangesetServiceClient interface {
 	HandoffChangeset(ctx context.Context, in *HandoffChangesetRequest, opts ...grpc.CallOption) (*Changeset, error)
 	CopyPath(ctx context.Context, in *CopyPathRequest, opts ...grpc.CallOption) (*PathOperationResponse, error)
 	MovePath(ctx context.Context, in *MovePathRequest, opts ...grpc.CallOption) (*PathOperationResponse, error)
-	CreatePathIntent(ctx context.Context, in *CreatePathIntentRequest, opts ...grpc.CallOption) (*PathIntent, error)
-	ListPathIntents(ctx context.Context, in *ListPathIntentsRequest, opts ...grpc.CallOption) (*ListPathIntentsResponse, error)
-	DeletePathIntent(ctx context.Context, in *DeletePathIntentRequest, opts ...grpc.CallOption) (*Empty, error)
+	// Removed RPCs: CreatePathIntent, ListPathIntents, DeletePathIntent
+	// (replaced by automatic draft-changeset path overlap warnings).
+	// Speculative batched land queue RPCs: enqueue a changeset for async
+	// validated landing, inspect its queue state/position, list entries in a
+	// slice lane, or cancel a queued entry before it begins landing.
+	EnqueueLand(ctx context.Context, in *EnqueueLandRequest, opts ...grpc.CallOption) (*LandQueueEntry, error)
+	GetLandStatus(ctx context.Context, in *GetLandStatusRequest, opts ...grpc.CallOption) (*LandQueueEntry, error)
+	ListLandQueue(ctx context.Context, in *ListLandQueueRequest, opts ...grpc.CallOption) (*ListLandQueueResponse, error)
+	CancelLand(ctx context.Context, in *CancelLandRequest, opts ...grpc.CallOption) (*LandQueueEntry, error)
+	// AttachPatchsetConversation attaches a strictly scoped agent conversation
+	// transcript slice (with harness version and per-reply model metadata) to a
+	// changeset patchset.
+	AttachPatchsetConversation(ctx context.Context, in *AttachPatchsetConversationRequest, opts ...grpc.CallOption) (*PatchsetConversationSummary, error)
+	// GetPatchsetConversation fetches the scoped agent conversation slice
+	// attached to a changeset patchset.
+	GetPatchsetConversation(ctx context.Context, in *GetPatchsetConversationRequest, opts ...grpc.CallOption) (*GetPatchsetConversationResponse, error)
+	// DeletePatchsetConversation removes an attached agent conversation slice
+	// from a changeset patchset.
+	DeletePatchsetConversation(ctx context.Context, in *DeletePatchsetConversationRequest, opts ...grpc.CallOption) (*Empty, error)
+	// Inline and general code review threads, replies, resolution, and formal
+	// review verdicts (approved, changes_requested, commented).
+	ListReviewThreads(ctx context.Context, in *ListReviewThreadsRequest, opts ...grpc.CallOption) (*ListReviewThreadsResponse, error)
+	CreateReviewThread(ctx context.Context, in *CreateReviewThreadRequest, opts ...grpc.CallOption) (*ReviewThread, error)
+	ReplyReviewThread(ctx context.Context, in *ReplyReviewThreadRequest, opts ...grpc.CallOption) (*ReviewComment, error)
+	SetReviewThreadStatus(ctx context.Context, in *SetReviewThreadStatusRequest, opts ...grpc.CallOption) (*ReviewThread, error)
+	SubmitChangesetReview(ctx context.Context, in *SubmitChangesetReviewRequest, opts ...grpc.CallOption) (*ChangesetReview, error)
+	ListChangesetReviews(ctx context.Context, in *ListChangesetReviewsRequest, opts ...grpc.CallOption) (*ListChangesetReviewsResponse, error)
 }
 
 type changesetServiceClient struct {
@@ -214,27 +248,117 @@ func (c *changesetServiceClient) MovePath(ctx context.Context, in *MovePathReque
 	return out, nil
 }
 
-func (c *changesetServiceClient) CreatePathIntent(ctx context.Context, in *CreatePathIntentRequest, opts ...grpc.CallOption) (*PathIntent, error) {
-	out := new(PathIntent)
-	err := c.cc.Invoke(ctx, ChangesetService_CreatePathIntent_FullMethodName, in, out, opts...)
+func (c *changesetServiceClient) EnqueueLand(ctx context.Context, in *EnqueueLandRequest, opts ...grpc.CallOption) (*LandQueueEntry, error) {
+	out := new(LandQueueEntry)
+	err := c.cc.Invoke(ctx, ChangesetService_EnqueueLand_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *changesetServiceClient) ListPathIntents(ctx context.Context, in *ListPathIntentsRequest, opts ...grpc.CallOption) (*ListPathIntentsResponse, error) {
-	out := new(ListPathIntentsResponse)
-	err := c.cc.Invoke(ctx, ChangesetService_ListPathIntents_FullMethodName, in, out, opts...)
+func (c *changesetServiceClient) GetLandStatus(ctx context.Context, in *GetLandStatusRequest, opts ...grpc.CallOption) (*LandQueueEntry, error) {
+	out := new(LandQueueEntry)
+	err := c.cc.Invoke(ctx, ChangesetService_GetLandStatus_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *changesetServiceClient) DeletePathIntent(ctx context.Context, in *DeletePathIntentRequest, opts ...grpc.CallOption) (*Empty, error) {
+func (c *changesetServiceClient) ListLandQueue(ctx context.Context, in *ListLandQueueRequest, opts ...grpc.CallOption) (*ListLandQueueResponse, error) {
+	out := new(ListLandQueueResponse)
+	err := c.cc.Invoke(ctx, ChangesetService_ListLandQueue_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) CancelLand(ctx context.Context, in *CancelLandRequest, opts ...grpc.CallOption) (*LandQueueEntry, error) {
+	out := new(LandQueueEntry)
+	err := c.cc.Invoke(ctx, ChangesetService_CancelLand_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) AttachPatchsetConversation(ctx context.Context, in *AttachPatchsetConversationRequest, opts ...grpc.CallOption) (*PatchsetConversationSummary, error) {
+	out := new(PatchsetConversationSummary)
+	err := c.cc.Invoke(ctx, ChangesetService_AttachPatchsetConversation_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) GetPatchsetConversation(ctx context.Context, in *GetPatchsetConversationRequest, opts ...grpc.CallOption) (*GetPatchsetConversationResponse, error) {
+	out := new(GetPatchsetConversationResponse)
+	err := c.cc.Invoke(ctx, ChangesetService_GetPatchsetConversation_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) DeletePatchsetConversation(ctx context.Context, in *DeletePatchsetConversationRequest, opts ...grpc.CallOption) (*Empty, error) {
 	out := new(Empty)
-	err := c.cc.Invoke(ctx, ChangesetService_DeletePathIntent_FullMethodName, in, out, opts...)
+	err := c.cc.Invoke(ctx, ChangesetService_DeletePatchsetConversation_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) ListReviewThreads(ctx context.Context, in *ListReviewThreadsRequest, opts ...grpc.CallOption) (*ListReviewThreadsResponse, error) {
+	out := new(ListReviewThreadsResponse)
+	err := c.cc.Invoke(ctx, ChangesetService_ListReviewThreads_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) CreateReviewThread(ctx context.Context, in *CreateReviewThreadRequest, opts ...grpc.CallOption) (*ReviewThread, error) {
+	out := new(ReviewThread)
+	err := c.cc.Invoke(ctx, ChangesetService_CreateReviewThread_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) ReplyReviewThread(ctx context.Context, in *ReplyReviewThreadRequest, opts ...grpc.CallOption) (*ReviewComment, error) {
+	out := new(ReviewComment)
+	err := c.cc.Invoke(ctx, ChangesetService_ReplyReviewThread_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) SetReviewThreadStatus(ctx context.Context, in *SetReviewThreadStatusRequest, opts ...grpc.CallOption) (*ReviewThread, error) {
+	out := new(ReviewThread)
+	err := c.cc.Invoke(ctx, ChangesetService_SetReviewThreadStatus_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) SubmitChangesetReview(ctx context.Context, in *SubmitChangesetReviewRequest, opts ...grpc.CallOption) (*ChangesetReview, error) {
+	out := new(ChangesetReview)
+	err := c.cc.Invoke(ctx, ChangesetService_SubmitChangesetReview_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *changesetServiceClient) ListChangesetReviews(ctx context.Context, in *ListChangesetReviewsRequest, opts ...grpc.CallOption) (*ListChangesetReviewsResponse, error) {
+	out := new(ListChangesetReviewsResponse)
+	err := c.cc.Invoke(ctx, ChangesetService_ListChangesetReviews_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -268,9 +392,33 @@ type ChangesetServiceServer interface {
 	HandoffChangeset(context.Context, *HandoffChangesetRequest) (*Changeset, error)
 	CopyPath(context.Context, *CopyPathRequest) (*PathOperationResponse, error)
 	MovePath(context.Context, *MovePathRequest) (*PathOperationResponse, error)
-	CreatePathIntent(context.Context, *CreatePathIntentRequest) (*PathIntent, error)
-	ListPathIntents(context.Context, *ListPathIntentsRequest) (*ListPathIntentsResponse, error)
-	DeletePathIntent(context.Context, *DeletePathIntentRequest) (*Empty, error)
+	// Removed RPCs: CreatePathIntent, ListPathIntents, DeletePathIntent
+	// (replaced by automatic draft-changeset path overlap warnings).
+	// Speculative batched land queue RPCs: enqueue a changeset for async
+	// validated landing, inspect its queue state/position, list entries in a
+	// slice lane, or cancel a queued entry before it begins landing.
+	EnqueueLand(context.Context, *EnqueueLandRequest) (*LandQueueEntry, error)
+	GetLandStatus(context.Context, *GetLandStatusRequest) (*LandQueueEntry, error)
+	ListLandQueue(context.Context, *ListLandQueueRequest) (*ListLandQueueResponse, error)
+	CancelLand(context.Context, *CancelLandRequest) (*LandQueueEntry, error)
+	// AttachPatchsetConversation attaches a strictly scoped agent conversation
+	// transcript slice (with harness version and per-reply model metadata) to a
+	// changeset patchset.
+	AttachPatchsetConversation(context.Context, *AttachPatchsetConversationRequest) (*PatchsetConversationSummary, error)
+	// GetPatchsetConversation fetches the scoped agent conversation slice
+	// attached to a changeset patchset.
+	GetPatchsetConversation(context.Context, *GetPatchsetConversationRequest) (*GetPatchsetConversationResponse, error)
+	// DeletePatchsetConversation removes an attached agent conversation slice
+	// from a changeset patchset.
+	DeletePatchsetConversation(context.Context, *DeletePatchsetConversationRequest) (*Empty, error)
+	// Inline and general code review threads, replies, resolution, and formal
+	// review verdicts (approved, changes_requested, commented).
+	ListReviewThreads(context.Context, *ListReviewThreadsRequest) (*ListReviewThreadsResponse, error)
+	CreateReviewThread(context.Context, *CreateReviewThreadRequest) (*ReviewThread, error)
+	ReplyReviewThread(context.Context, *ReplyReviewThreadRequest) (*ReviewComment, error)
+	SetReviewThreadStatus(context.Context, *SetReviewThreadStatusRequest) (*ReviewThread, error)
+	SubmitChangesetReview(context.Context, *SubmitChangesetReviewRequest) (*ChangesetReview, error)
+	ListChangesetReviews(context.Context, *ListChangesetReviewsRequest) (*ListChangesetReviewsResponse, error)
 }
 
 // UnimplementedChangesetServiceServer should be embedded to have forward compatible implementations.
@@ -322,14 +470,44 @@ func (UnimplementedChangesetServiceServer) CopyPath(context.Context, *CopyPathRe
 func (UnimplementedChangesetServiceServer) MovePath(context.Context, *MovePathRequest) (*PathOperationResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method MovePath not implemented")
 }
-func (UnimplementedChangesetServiceServer) CreatePathIntent(context.Context, *CreatePathIntentRequest) (*PathIntent, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method CreatePathIntent not implemented")
+func (UnimplementedChangesetServiceServer) EnqueueLand(context.Context, *EnqueueLandRequest) (*LandQueueEntry, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method EnqueueLand not implemented")
 }
-func (UnimplementedChangesetServiceServer) ListPathIntents(context.Context, *ListPathIntentsRequest) (*ListPathIntentsResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method ListPathIntents not implemented")
+func (UnimplementedChangesetServiceServer) GetLandStatus(context.Context, *GetLandStatusRequest) (*LandQueueEntry, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetLandStatus not implemented")
 }
-func (UnimplementedChangesetServiceServer) DeletePathIntent(context.Context, *DeletePathIntentRequest) (*Empty, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method DeletePathIntent not implemented")
+func (UnimplementedChangesetServiceServer) ListLandQueue(context.Context, *ListLandQueueRequest) (*ListLandQueueResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListLandQueue not implemented")
+}
+func (UnimplementedChangesetServiceServer) CancelLand(context.Context, *CancelLandRequest) (*LandQueueEntry, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CancelLand not implemented")
+}
+func (UnimplementedChangesetServiceServer) AttachPatchsetConversation(context.Context, *AttachPatchsetConversationRequest) (*PatchsetConversationSummary, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AttachPatchsetConversation not implemented")
+}
+func (UnimplementedChangesetServiceServer) GetPatchsetConversation(context.Context, *GetPatchsetConversationRequest) (*GetPatchsetConversationResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetPatchsetConversation not implemented")
+}
+func (UnimplementedChangesetServiceServer) DeletePatchsetConversation(context.Context, *DeletePatchsetConversationRequest) (*Empty, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeletePatchsetConversation not implemented")
+}
+func (UnimplementedChangesetServiceServer) ListReviewThreads(context.Context, *ListReviewThreadsRequest) (*ListReviewThreadsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListReviewThreads not implemented")
+}
+func (UnimplementedChangesetServiceServer) CreateReviewThread(context.Context, *CreateReviewThreadRequest) (*ReviewThread, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateReviewThread not implemented")
+}
+func (UnimplementedChangesetServiceServer) ReplyReviewThread(context.Context, *ReplyReviewThreadRequest) (*ReviewComment, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReplyReviewThread not implemented")
+}
+func (UnimplementedChangesetServiceServer) SetReviewThreadStatus(context.Context, *SetReviewThreadStatusRequest) (*ReviewThread, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetReviewThreadStatus not implemented")
+}
+func (UnimplementedChangesetServiceServer) SubmitChangesetReview(context.Context, *SubmitChangesetReviewRequest) (*ChangesetReview, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SubmitChangesetReview not implemented")
+}
+func (UnimplementedChangesetServiceServer) ListChangesetReviews(context.Context, *ListChangesetReviewsRequest) (*ListChangesetReviewsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListChangesetReviews not implemented")
 }
 
 // UnsafeChangesetServiceServer may be embedded to opt out of forward compatibility for this service.
@@ -613,56 +791,236 @@ func _ChangesetService_MovePath_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ChangesetService_CreatePathIntent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CreatePathIntentRequest)
+func _ChangesetService_EnqueueLand_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnqueueLandRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ChangesetServiceServer).CreatePathIntent(ctx, in)
+		return srv.(ChangesetServiceServer).EnqueueLand(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: ChangesetService_CreatePathIntent_FullMethodName,
+		FullMethod: ChangesetService_EnqueueLand_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ChangesetServiceServer).CreatePathIntent(ctx, req.(*CreatePathIntentRequest))
+		return srv.(ChangesetServiceServer).EnqueueLand(ctx, req.(*EnqueueLandRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ChangesetService_ListPathIntents_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListPathIntentsRequest)
+func _ChangesetService_GetLandStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLandStatusRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ChangesetServiceServer).ListPathIntents(ctx, in)
+		return srv.(ChangesetServiceServer).GetLandStatus(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: ChangesetService_ListPathIntents_FullMethodName,
+		FullMethod: ChangesetService_GetLandStatus_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ChangesetServiceServer).ListPathIntents(ctx, req.(*ListPathIntentsRequest))
+		return srv.(ChangesetServiceServer).GetLandStatus(ctx, req.(*GetLandStatusRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ChangesetService_DeletePathIntent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(DeletePathIntentRequest)
+func _ChangesetService_ListLandQueue_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListLandQueueRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ChangesetServiceServer).DeletePathIntent(ctx, in)
+		return srv.(ChangesetServiceServer).ListLandQueue(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: ChangesetService_DeletePathIntent_FullMethodName,
+		FullMethod: ChangesetService_ListLandQueue_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ChangesetServiceServer).DeletePathIntent(ctx, req.(*DeletePathIntentRequest))
+		return srv.(ChangesetServiceServer).ListLandQueue(ctx, req.(*ListLandQueueRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_CancelLand_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelLandRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).CancelLand(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_CancelLand_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).CancelLand(ctx, req.(*CancelLandRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_AttachPatchsetConversation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AttachPatchsetConversationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).AttachPatchsetConversation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_AttachPatchsetConversation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).AttachPatchsetConversation(ctx, req.(*AttachPatchsetConversationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_GetPatchsetConversation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetPatchsetConversationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).GetPatchsetConversation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_GetPatchsetConversation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).GetPatchsetConversation(ctx, req.(*GetPatchsetConversationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_DeletePatchsetConversation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeletePatchsetConversationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).DeletePatchsetConversation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_DeletePatchsetConversation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).DeletePatchsetConversation(ctx, req.(*DeletePatchsetConversationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_ListReviewThreads_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListReviewThreadsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).ListReviewThreads(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_ListReviewThreads_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).ListReviewThreads(ctx, req.(*ListReviewThreadsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_CreateReviewThread_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateReviewThreadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).CreateReviewThread(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_CreateReviewThread_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).CreateReviewThread(ctx, req.(*CreateReviewThreadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_ReplyReviewThread_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplyReviewThreadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).ReplyReviewThread(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_ReplyReviewThread_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).ReplyReviewThread(ctx, req.(*ReplyReviewThreadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_SetReviewThreadStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetReviewThreadStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).SetReviewThreadStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_SetReviewThreadStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).SetReviewThreadStatus(ctx, req.(*SetReviewThreadStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_SubmitChangesetReview_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SubmitChangesetReviewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).SubmitChangesetReview(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_SubmitChangesetReview_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).SubmitChangesetReview(ctx, req.(*SubmitChangesetReviewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChangesetService_ListChangesetReviews_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListChangesetReviewsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChangesetServiceServer).ListChangesetReviews(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChangesetService_ListChangesetReviews_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChangesetServiceServer).ListChangesetReviews(ctx, req.(*ListChangesetReviewsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -735,16 +1093,56 @@ var ChangesetService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ChangesetService_MovePath_Handler,
 		},
 		{
-			MethodName: "CreatePathIntent",
-			Handler:    _ChangesetService_CreatePathIntent_Handler,
+			MethodName: "EnqueueLand",
+			Handler:    _ChangesetService_EnqueueLand_Handler,
 		},
 		{
-			MethodName: "ListPathIntents",
-			Handler:    _ChangesetService_ListPathIntents_Handler,
+			MethodName: "GetLandStatus",
+			Handler:    _ChangesetService_GetLandStatus_Handler,
 		},
 		{
-			MethodName: "DeletePathIntent",
-			Handler:    _ChangesetService_DeletePathIntent_Handler,
+			MethodName: "ListLandQueue",
+			Handler:    _ChangesetService_ListLandQueue_Handler,
+		},
+		{
+			MethodName: "CancelLand",
+			Handler:    _ChangesetService_CancelLand_Handler,
+		},
+		{
+			MethodName: "AttachPatchsetConversation",
+			Handler:    _ChangesetService_AttachPatchsetConversation_Handler,
+		},
+		{
+			MethodName: "GetPatchsetConversation",
+			Handler:    _ChangesetService_GetPatchsetConversation_Handler,
+		},
+		{
+			MethodName: "DeletePatchsetConversation",
+			Handler:    _ChangesetService_DeletePatchsetConversation_Handler,
+		},
+		{
+			MethodName: "ListReviewThreads",
+			Handler:    _ChangesetService_ListReviewThreads_Handler,
+		},
+		{
+			MethodName: "CreateReviewThread",
+			Handler:    _ChangesetService_CreateReviewThread_Handler,
+		},
+		{
+			MethodName: "ReplyReviewThread",
+			Handler:    _ChangesetService_ReplyReviewThread_Handler,
+		},
+		{
+			MethodName: "SetReviewThreadStatus",
+			Handler:    _ChangesetService_SetReviewThreadStatus_Handler,
+		},
+		{
+			MethodName: "SubmitChangesetReview",
+			Handler:    _ChangesetService_SubmitChangesetReview_Handler,
+		},
+		{
+			MethodName: "ListChangesetReviews",
+			Handler:    _ChangesetService_ListChangesetReviews_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

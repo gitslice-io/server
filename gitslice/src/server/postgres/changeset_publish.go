@@ -289,6 +289,10 @@ func (s *ChangesetStore) claimPendingPublishBatchForRef(ctx context.Context, req
 		}
 		pending = append(pending, row)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
@@ -467,6 +471,10 @@ func (s *ChangesetStore) buildPendingPublishBatch(ctx context.Context, claim *pe
 		}
 		changesetsByID[id] = cs
 	}
+	if err := csRows.Err(); err != nil {
+		_ = csRows.Close()
+		return nil, err
+	}
 	if err := csRows.Close(); err != nil {
 		return nil, err
 	}
@@ -481,7 +489,7 @@ func (s *ChangesetStore) buildPendingPublishBatch(ctx context.Context, claim *pe
 			patchsetIDs = append(patchsetIDs, row.PatchsetID)
 		}
 	}
-	patchsetsByID, err := getPatchsets(ctx, s.pubDB(), patchsetIDs)
+	patchsetsByID, err := s.getPatchsets(ctx, s.pubDB(), patchsetIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -680,6 +688,10 @@ func (s *ChangesetStore) buildFailedPathHeadReconciles(ctx context.Context, targ
 			}
 			paths = append(paths, p)
 		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
 		if err := rows.Close(); err != nil {
 			return nil, err
 		}
@@ -779,7 +791,11 @@ func (s *ChangesetStore) finalizePendingPublishBatch(ctx context.Context, claim 
 		if err := resetPendingPublishClaimsTx(ctx, tx, build.SkippedPendingIDs, claim.ClaimToken); err != nil {
 			return false, err
 		}
-		return false, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		s.notifyPublishReverted(build.FailedPending)
+		return false, nil
 	}
 	if err := lockPendingPublishChangesetsTx(ctx, tx, build.ChangesetUpdates); err != nil {
 		if errors.Is(err, ErrConflict) {
@@ -814,9 +830,6 @@ func (s *ChangesetStore) finalizePendingPublishBatch(ctx context.Context, claim 
 	if err := markChangesetsSubmittedTx(ctx, tx, d, build.ChangesetUpdates); err != nil {
 		return false, err
 	}
-	if err := clearSubmittedPathIntentsTx(ctx, tx, build.ChangesetUpdates); err != nil {
-		return false, err
-	}
 	if err := advanceSubmittedStackChildrenTx(ctx, tx, build.ChangesetUpdates); err != nil {
 		return false, err
 	}
@@ -848,7 +861,23 @@ func (s *ChangesetStore) finalizePendingPublishBatch(ctx context.Context, claim 
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	s.notifyPublishReverted(build.FailedPending)
 	return false, nil
+}
+
+func (s *ChangesetStore) notifyPublishReverted(failed []failedPendingUpdate) {
+	if s == nil || s.onPublishReverted == nil || len(failed) == 0 {
+		return
+	}
+	var ids []string
+	for _, row := range failed {
+		if row.RevertToDraft && row.ChangesetID != "" {
+			ids = append(ids, row.ChangesetID)
+		}
+	}
+	if len(ids) > 0 {
+		s.onPublishReverted(ids)
+	}
 }
 
 func (s *ChangesetStore) PendingPublishDepth(ctx context.Context) (int, error) {

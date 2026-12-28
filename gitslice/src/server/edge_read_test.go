@@ -10,14 +10,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"gitslice.io/gitslice/client/edgefetch"
+	"gitslice.io/gitslice/contracts/edgeclient"
 	"gitslice.io/gitslice/core/objectid"
 	"gitslice.io/gitslice/core/objectstore"
+	"gitslice.io/gitslice/core/objectstore/packed"
 	"gitslice.io/gitslice/core/treestore"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/service"
@@ -404,13 +408,13 @@ func TestEdgeRead_SingleBlobHeadersCompressionRedirectAndIsolation(t *testing.T)
 	if !bytes.Equal(rec.Body.Bytes(), f.neoBlobData) {
 		t.Fatalf("body mismatch: got %q, want %q", rec.Body.String(), string(f.neoBlobData))
 	}
-	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+	if got := rec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
 		t.Fatalf("Cache-Control = %q", got)
 	}
 	if got := rec.Header().Get("ETag"); got != `"`+f.neoBlobHash+`"` {
 		t.Fatalf("ETag = %q", got)
 	}
-	if got := rec.Header().Get("Vary"); got != "Accept-Encoding" {
+	if got := strings.Join(rec.Header().Values("Vary"), ", "); got != "Authorization, X-Gitslice-Edge-Token, Accept-Encoding" {
 		t.Fatalf("Vary = %q", got)
 	}
 	if got := rec.Header().Get("Content-Length"); got != "20" {
@@ -566,7 +570,7 @@ func TestEdgeRead_TreesStrictSubtreeIsolation(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET allowed tree %s = %d, body=%s", tid, rec.Code, rec.Body.String())
 		}
-		if got := rec.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		if got := rec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
 			t.Fatalf("Cache-Control = %q", got)
 		}
 		var node treestore.Node
@@ -753,12 +757,12 @@ func TestMountEdgeReadRoutes(t *testing.T) {
 	}
 }
 
-func TestEdgeRead_EndToEndWithEdgeFetchClient(t *testing.T) {
+func TestEdgeRead_EndToEndWithEdgeClient(t *testing.T) {
 	f := newEdgeTestFixture(t, nil)
 	srv := httptest.NewServer(f.handler)
 	defer srv.Close()
 
-	client, err := edgefetch.New(edgefetch.Config{
+	client, err := edgeclient.New(edgeclient.Config{
 		EdgeBaseURL: srv.URL,
 		AuthToken:   f.bobToken,
 		Account:     "sunny",
@@ -767,7 +771,7 @@ func TestEdgeRead_EndToEndWithEdgeFetchClient(t *testing.T) {
 		Now:         func() time.Time { return f.now },
 	})
 	if err != nil {
-		t.Fatalf("edgefetch.New: %v", err)
+		t.Fatalf("edgeclient.New: %v", err)
 	}
 
 	// Single blob (zstd-compressed on wire, SHA-256 verified by client).
@@ -798,10 +802,10 @@ func TestEdgeRead_EndToEndWithEdgeFetchClient(t *testing.T) {
 	}
 
 	// Cross-slice isolation end-to-end: private secret blob & tree denied with 403 (not fallback).
-	if _, err := client.GetBlob(context.Background(), f.secBlobHash); err == nil || edgefetch.ShouldFallback(err) {
+	if _, err := client.GetBlob(context.Background(), f.secBlobHash); err == nil || edgeclient.ShouldFallback(err) {
 		t.Fatalf("expected non-fallback 403 for private blob, got %v", err)
 	}
-	if _, _, err := client.GetTree(context.Background(), f.secTreeID); err == nil || edgefetch.ShouldFallback(err) {
+	if _, _, err := client.GetTree(context.Background(), f.secTreeID); err == nil || edgeclient.ShouldFallback(err) {
 		t.Fatalf("expected non-fallback 403 for private tree, got %v", err)
 	}
 }
@@ -846,5 +850,530 @@ func TestEdgeRead_PreservesCORSOriginInVaryHeader(t *testing.T) {
 	batchVary := strings.Join(recBatch.Header().Values("Vary"), ", ")
 	if !strings.Contains(batchVary, "Origin") || !strings.Contains(batchVary, "Accept-Encoding") {
 		t.Fatalf("POST blobs:batch Vary = %q, want both Origin and Accept-Encoding", batchVary)
+	}
+}
+
+type memPackIndex struct {
+	entries map[string]packed.Location
+}
+
+func (m *memPackIndex) Lookup(_ context.Context, key string) (packed.Location, bool, error) {
+	loc, ok := m.entries[key]
+	return loc, ok, nil
+}
+
+func (m *memPackIndex) RecordPack(_ context.Context, packKey string, entries []packed.IndexedEntry) error {
+	if m.entries == nil {
+		m.entries = make(map[string]packed.Location, len(entries))
+	}
+	for _, e := range entries {
+		m.entries[e.ObjectKey] = packed.Location{
+			PackKey:   packKey,
+			Offset:    e.Offset,
+			Length:    e.Length,
+			Codec:     e.Codec,
+			RawLength: e.RawLength,
+		}
+	}
+	return nil
+}
+
+func (m *memPackIndex) DeleteKey(_ context.Context, key string) error {
+	delete(m.entries, key)
+	return nil
+}
+
+func TestEdgeRead_PackedObjectsReturnImmutableCacheHeadersAndStrongETag(t *testing.T) {
+	ctx := context.Background()
+	packIdx := &memPackIndex{}
+	var packedStore *packed.Store
+
+	f := newEdgeTestFixture(t, func(base service.ObjectStore) service.ObjectStore {
+		ps := packed.New(base, packIdx).(*packed.Store)
+		packedStore = ps
+		return &presigningObjectStore{
+			ObjectStore: ps,
+			presignFn: func(ctx context.Context, key string, ttl time.Duration) (string, bool, error) {
+				// Packed objects cannot be presigned as loose R2 objects.
+				if _, ok := packIdx.entries[key]; ok {
+					return "", false, nil
+				}
+				return "https://r2.example.invalid/presigned/" + key, true, nil
+			},
+		}
+	})
+
+	// Move neoBlob and neoTree from loose storage into a packfile so they are
+	// served exclusively via packed.Store range-read unpacking.
+	blobKey := objectstore.BlobKey(f.neoBlobHash)
+	treeKey := treestore.Key(f.neoTreeID)
+	treeRC, err := f.mem.Objects.Get(ctx, treeKey, 0, 0)
+	if err != nil {
+		t.Fatalf("read loose tree: %v", err)
+	}
+	treeBytes, err := io.ReadAll(treeRC)
+	_ = treeRC.Close()
+	if err != nil {
+		t.Fatalf("readAll loose tree: %v", err)
+	}
+
+	if err := packedStore.PutPack(ctx, "packs/test-pack-001.gsp", map[string][]byte{
+		blobKey: f.neoBlobData,
+		treeKey: treeBytes,
+	}); err != nil {
+		t.Fatalf("PutPack: %v", err)
+	}
+	if err := f.mem.Objects.Delete(ctx, blobKey); err != nil {
+		t.Fatalf("delete loose blob: %v", err)
+	}
+	if err := f.mem.Objects.Delete(ctx, treeKey); err != nil {
+		t.Fatalf("delete loose tree: %v", err)
+	}
+
+	code, neoTok := f.mintToken(t, f.bobToken, service.EdgeTokenMintRequest{
+		Account:  "sunny",
+		Slice:    "neo",
+		CommitID: f.commitID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("mint neo token = %d", code)
+	}
+
+	// Packed blob GET (identity encoding, as sent by Cloudflare edge-cache worker).
+	for _, target := range []string{
+		"/v1/objects/blobs/" + f.neoBlobHash,
+		"/v1/objects/blobs/" + f.neoBlobHash + "?redirect=1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+neoTok.Token)
+		req.Header.Set("Accept-Encoding", "identity")
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body=%s", target, rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), f.neoBlobData) {
+			t.Fatalf("GET %s body mismatch", target)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
+			t.Fatalf("GET %s Cache-Control = %q", target, got)
+		}
+		wantETag := `"` + f.neoBlobHash + `"`
+		if got := rec.Header().Get("ETag"); got != wantETag || strings.HasPrefix(got, "W/") {
+			t.Fatalf("GET %s ETag = %q, want strong %q", target, got, wantETag)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("GET %s Content-Encoding = %q, want empty", target, got)
+		}
+	}
+
+	// Packed tree GET (identity encoding, as sent by Cloudflare edge-cache worker).
+	for _, target := range []string{
+		"/v1/objects/trees/" + f.neoTreeID,
+		"/v1/objects/trees/" + f.neoTreeID + "?redirect=1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("Authorization", "Bearer "+neoTok.Token)
+		req.Header.Set("Accept-Encoding", "identity")
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body=%s", target, rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), treeBytes) {
+			t.Fatalf("GET %s body mismatch", target)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "private, max-age=31536000, immutable" {
+			t.Fatalf("GET %s Cache-Control = %q", target, got)
+		}
+		wantETag := `"` + f.neoTreeID + `"`
+		if got := rec.Header().Get("ETag"); got != wantETag || strings.HasPrefix(got, "W/") {
+			t.Fatalf("GET %s ETag = %q, want strong %q", target, got, wantETag)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+			t.Fatalf("GET %s Content-Type = %q", target, got)
+		}
+	}
+}
+
+type rangePresigningObjectStore struct {
+	service.ObjectStore
+	presignFn      func(ctx context.Context, key string, ttl time.Duration) (string, bool, error)
+	presignRangeFn func(ctx context.Context, key string, offset, length int64, ttl time.Duration) (string, bool, error)
+}
+
+func (p *rangePresigningObjectStore) PresignGet(ctx context.Context, key string, ttl time.Duration) (string, bool, error) {
+	if p.presignFn == nil {
+		return "", false, nil
+	}
+	return p.presignFn(ctx, key, ttl)
+}
+
+func (p *rangePresigningObjectStore) PresignGetRange(ctx context.Context, key string, offset, length int64, ttl time.Duration) (string, bool, error) {
+	if p.presignRangeFn == nil {
+		return "", false, nil
+	}
+	return p.presignRangeFn(ctx, key, offset, length, ttl)
+}
+
+type fakePackedIndex struct {
+	locations map[string]packed.Location
+}
+
+func (f *fakePackedIndex) Lookup(_ context.Context, objectKey string) (packed.Location, bool, error) {
+	loc, ok := f.locations[objectKey]
+	return loc, ok, nil
+}
+
+func (f *fakePackedIndex) RecordPack(_ context.Context, _ string, _ []packed.IndexedEntry) error {
+	return nil
+}
+
+func (f *fakePackedIndex) DeleteKey(_ context.Context, key string) error {
+	delete(f.locations, key)
+	return nil
+}
+
+func TestEdgeRead_PresignRoutingRawStoreAndPackedIndex(t *testing.T) {
+	f := newEdgeTestFixture(t, nil)
+	code, neoTok := f.mintToken(t, f.bobToken, service.EdgeTokenMintRequest{
+		Account:  "sunny",
+		Slice:    "neo",
+		CommitID: f.commitID,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("mint neo token = %d", code)
+	}
+
+	var gotKey string
+	var gotRangeKey string
+	var gotRangeOffset, gotRangeLength int64
+
+	rawStore := &rangePresigningObjectStore{
+		ObjectStore: f.mem.Objects,
+		presignFn: func(_ context.Context, key string, _ time.Duration) (string, bool, error) {
+			gotKey = key
+			return "https://r2.example.invalid/loose/" + key, true, nil
+		},
+		presignRangeFn: func(_ context.Context, key string, offset, length int64, _ time.Duration) (string, bool, error) {
+			gotRangeKey = key
+			gotRangeOffset = offset
+			gotRangeLength = length
+			return "https://r2.example.invalid/range/" + key, true, nil
+		},
+	}
+	idx := &fakePackedIndex{locations: map[string]packed.Location{}}
+	// ObjectStore is plain mem.Objects (does NOT implement Presigner), while
+	// RawObjectStore implements Presigner + RangePresigner.
+	h := NewEdgeReadHandler(EdgeReadHandlerConfig{
+		ResolvePrincipal: f.mem.Auth.AuthenticateToken,
+		Auth:             f.mem.Auth,
+		Blobs:            f.mem.Blobs,
+		Repository:       f.mem.Repository,
+		Slices:           f.mem.Slices,
+		ObjectStore:      f.mem.Objects,
+		RawObjectStore:   rawStore,
+		PackedObjects:    idx,
+		TokenKey:         f.tokenKey,
+		Now:              func() time.Time { return f.now },
+	})
+
+	blobKey := objectstore.BlobKey(f.neoBlobHash)
+
+	// 1. Loose object (!found in packed index) -> 307 via RawObjectStore.PresignGet.
+	reqLoose := httptest.NewRequest(http.MethodGet, "/v1/objects/blobs/"+f.neoBlobHash+"?redirect=1", nil)
+	reqLoose.Header.Set("Authorization", "Bearer "+neoTok.Token)
+	recLoose := httptest.NewRecorder()
+	h.ServeHTTP(recLoose, reqLoose)
+	if recLoose.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("loose redirect status = %d, want 307", recLoose.Code)
+	}
+	if gotKey != blobKey || recLoose.Header().Get("Location") != "https://r2.example.invalid/loose/"+blobKey {
+		t.Fatalf("loose presign gotKey=%q loc=%q", gotKey, recLoose.Header().Get("Location"))
+	}
+
+	// 2. Packed object with CodecRaw -> 307 via RawObjectStore.PresignGetRange.
+	gotKey = ""
+	idx.locations[blobKey] = packed.Location{
+		PackKey: "packs/pack-001.pack",
+		Offset:  128,
+		Length:  int64(len(f.neoBlobData)),
+		Codec:   packed.CodecRaw,
+	}
+	reqRaw := httptest.NewRequest(http.MethodGet, "/v1/objects/blobs/"+f.neoBlobHash+"?redirect=1", nil)
+	reqRaw.Header.Set("Authorization", "Bearer "+neoTok.Token)
+	recRaw := httptest.NewRecorder()
+	h.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("raw-packed redirect status = %d, want 307", recRaw.Code)
+	}
+	if gotKey != "" {
+		t.Fatalf("expected PresignGetRange instead of PresignGet, gotKey=%q", gotKey)
+	}
+	if gotRangeKey != "packs/pack-001.pack" || gotRangeOffset != 128 || gotRangeLength != int64(len(f.neoBlobData)) {
+		t.Fatalf("range presign args = (%q, %d, %d)", gotRangeKey, gotRangeOffset, gotRangeLength)
+	}
+
+	// 3. Packed object with zstd codec -> falls back to origin streaming with immutable cache headers.
+	gotRangeKey = ""
+	idx.locations[blobKey] = packed.Location{
+		PackKey: "packs/pack-002.pack",
+		Offset:  64,
+		Length:  12,
+		Codec:   "zstd",
+	}
+	reqZstd := httptest.NewRequest(http.MethodGet, "/v1/objects/blobs/"+f.neoBlobHash+"?redirect=1", nil)
+	reqZstd.Header.Set("Authorization", "Bearer "+neoTok.Token)
+	recZstd := httptest.NewRecorder()
+	h.ServeHTTP(recZstd, reqZstd)
+	if recZstd.Code != http.StatusOK || !bytes.Equal(recZstd.Body.Bytes(), f.neoBlobData) {
+		t.Fatalf("zstd-packed fallback = (%d, %q), want (200, %q)", recZstd.Code, recZstd.Body.String(), string(f.neoBlobData))
+	}
+	if got := recZstd.Header().Get("Cache-Control"); got != edgeImmutableCacheCtrl {
+		t.Fatalf("zstd-packed fallback Cache-Control = %q, want %q", got, edgeImmutableCacheCtrl)
+	}
+	if gotKey != "" || gotRangeKey != "" {
+		t.Fatalf("zstd-packed object must not invoke presign: key=%q rangeKey=%q", gotKey, gotRangeKey)
+	}
+
+	// 4. Packed CodecRaw when RawObjectStore does NOT implement RangePresigner -> falls back cleanly to origin.
+	idx.locations[blobKey] = packed.Location{
+		PackKey: "packs/pack-001.pack",
+		Offset:  128,
+		Length:  int64(len(f.neoBlobData)),
+		Codec:   packed.CodecRaw,
+	}
+	noRangeHandler := NewEdgeReadHandler(EdgeReadHandlerConfig{
+		ResolvePrincipal: f.mem.Auth.AuthenticateToken,
+		Auth:             f.mem.Auth,
+		Blobs:            f.mem.Blobs,
+		Repository:       f.mem.Repository,
+		Slices:           f.mem.Slices,
+		ObjectStore:      f.mem.Objects,
+		RawObjectStore: &presigningObjectStore{
+			ObjectStore: f.mem.Objects,
+			presignFn: func(_ context.Context, key string, _ time.Duration) (string, bool, error) {
+				return "https://r2.example.invalid/should-not-be-called/" + key, true, nil
+			},
+		},
+		PackedObjects: idx,
+		TokenKey:      f.tokenKey,
+		Now:           func() time.Time { return f.now },
+	})
+	reqNoRange := httptest.NewRequest(http.MethodGet, "/v1/objects/blobs/"+f.neoBlobHash+"?redirect=1", nil)
+	reqNoRange.Header.Set("Authorization", "Bearer "+neoTok.Token)
+	recNoRange := httptest.NewRecorder()
+	noRangeHandler.ServeHTTP(recNoRange, reqNoRange)
+	if recNoRange.Code != http.StatusOK || !bytes.Equal(recNoRange.Body.Bytes(), f.neoBlobData) {
+		t.Fatalf("no-range fallback = (%d, %q), want (200, %q)", recNoRange.Code, recNoRange.Body.String(), string(f.neoBlobData))
+	}
+	if got := recNoRange.Header().Get("Cache-Control"); got != edgeImmutableCacheCtrl {
+		t.Fatalf("no-range fallback Cache-Control = %q, want %q", got, edgeImmutableCacheCtrl)
+	}
+}
+
+type countingObjectStore struct {
+	service.ObjectStore
+	rootTreeKey string
+	getStarted  chan struct{}
+	getRelease  chan struct{}
+	rootGets    atomic.Int32
+}
+
+func (c *countingObjectStore) Get(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if key == c.rootTreeKey {
+		c.rootGets.Add(1)
+		if c.getStarted != nil {
+			select {
+			case c.getStarted <- struct{}{}:
+			default:
+			}
+		}
+		if c.getRelease != nil {
+			select {
+			case <-c.getRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	return c.ObjectStore.Get(ctx, key, offset, length)
+}
+
+func TestEdgeRead_EndToEndWithContractsEdgeClient_RedirectBatchAndSnapshotCache(t *testing.T) {
+	// 1. End-to-end contracts/edgeclient against NewEdgeReadHandler with live
+	// 307 presigned redirect + GSB1 binary zstd batch.
+	var r2Calls atomic.Int32
+	var r2SawAuth atomic.Bool
+	r2Blobs := map[string][]byte{}
+	r2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r2Calls.Add(1)
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-Gitslice-Edge-Token") != "" {
+			r2SawAuth.Store(true)
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/r2/")
+		data, ok := r2Blobs[key]
+		if !ok {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(data)
+	}))
+	defer r2Srv.Close()
+
+	f := newEdgeTestFixture(t, func(base service.ObjectStore) service.ObjectStore {
+		return &presigningObjectStore{
+			ObjectStore: base,
+			presignFn: func(_ context.Context, key string, _ time.Duration) (string, bool, error) {
+				if _, ok := r2Blobs[key]; ok {
+					return r2Srv.URL + "/r2/" + key + "?X-Amz-Signature=ok", true, nil
+				}
+				return "", false, nil
+			},
+		}
+	})
+	r2Blobs[objectstore.BlobKey(f.neoBigHash)] = f.neoBigData
+
+	edgeSrv := httptest.NewServer(f.handler)
+	defer edgeSrv.Close()
+
+	preferBinary := true
+	client, err := edgeclient.New(edgeclient.Config{
+		EdgeBaseURL:       edgeSrv.URL,
+		AuthToken:         f.bobToken,
+		Account:           "sunny",
+		Slice:             "neo",
+		CommitID:          f.commitID,
+		AllowRedirect:     true,
+		PreferBinaryBatch: &preferBinary,
+		Now:               func() time.Time { return f.now },
+	})
+	if err != nil {
+		t.Fatalf("edgeclient.New: %v", err)
+	}
+
+	// Single blob with AllowRedirect=true follows 307 to r2Srv, strips Authorization, and verifies SHA-256.
+	gotBig, err := client.GetBlob(context.Background(), f.neoBigHash)
+	if err != nil || !bytes.Equal(gotBig, f.neoBigData) {
+		t.Fatalf("edgeclient.GetBlob(redirect) err=%v len=%d", err, len(gotBig))
+	}
+	if r2Calls.Load() != 1 {
+		t.Fatalf("expected 1 presigned R2 GET, got %d", r2Calls.Load())
+	}
+	if r2SawAuth.Load() {
+		t.Fatal("Authorization header leaked across 307 redirect to presigned R2 server")
+	}
+
+	// GSB1 binary zstd batch fetch for blobs & trees.
+	gotBlobs, missing, err := client.GetBlobsBatch(context.Background(), []string{f.neoBlobHash, f.neoBigHash})
+	if err != nil || len(missing) != 0 || len(gotBlobs) != 2 {
+		t.Fatalf("edgeclient.GetBlobsBatch err=%v missing=%v len=%d", err, missing, len(gotBlobs))
+	}
+	if !bytes.Equal(gotBlobs[f.neoBlobHash], f.neoBlobData) || !bytes.Equal(gotBlobs[f.neoBigHash], f.neoBigData) {
+		t.Fatalf("edgeclient.GetBlobsBatch payload mismatch")
+	}
+
+	gotTrees, missingTrees, err := client.GetTreesBatch(context.Background(), []string{f.neoTreeID, f.neoSubTree})
+	if err != nil || len(missingTrees) != 0 || len(gotTrees) != 2 {
+		t.Fatalf("edgeclient.GetTreesBatch err=%v missing=%v len=%d", err, missingTrees, len(gotTrees))
+	}
+
+	// Cross-slice isolation: private secret slice's blob denied with 403 (non-fallback).
+	if _, err := client.GetBlob(context.Background(), f.secBlobHash); err == nil || edgeclient.ShouldFallback(err) {
+		t.Fatalf("expected non-fallback 403 for private blob, got %v", err)
+	}
+
+	// 2. Cold snapshotCache singleflight deduplication: 64 concurrent cold requests
+	// for the same snapshot must execute only 1 tree walk (no stampede).
+	sfFixture := newEdgeTestFixture(t, nil)
+	countingStore := &countingObjectStore{
+		ObjectStore: sfFixture.mem.Objects,
+		rootTreeKey: treestore.Key(sfFixture.rootTreeID),
+		getStarted:  make(chan struct{}, 1),
+		getRelease:  make(chan struct{}),
+	}
+	sfSvc := &service.EdgeReadService{
+		Auth:        sfFixture.mem.Auth,
+		Blobs:       sfFixture.mem.Blobs,
+		Repository:  &rootTreeRepoOverride{RepositoryStore: sfFixture.mem.Repository, commitRoots: map[string]string{sfFixture.commitID: sfFixture.rootTreeID}},
+		Slices:      sfFixture.mem.Slices,
+		ObjectStore: countingStore,
+		TokenKey:    sfFixture.tokenKey,
+		Now:         func() time.Time { return sfFixture.now },
+	}
+	claims := service.EdgeReadClaims{
+		Account:    "sunny",
+		Slice:      "neo",
+		SliceID:    sfFixture.neoSlice.Id,
+		CommitID:   sfFixture.commitID,
+		RootTreeID: sfFixture.rootTreeID,
+		Kind:       service.EdgeObjectKindTrees,
+	}
+
+	const concurrency = 64
+	errs := make([]error, concurrency)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			allowed, aErr := sfSvc.AuthorizeTrees(context.Background(), claims, []string{sfFixture.neoTreeID})
+			if aErr != nil {
+				errs[idx] = aErr
+				return
+			}
+			if !allowed[sfFixture.neoTreeID] {
+				errs[idx] = http.ErrNoLocation
+			}
+		}(i)
+	}
+
+	select {
+	case <-countingStore.getStarted:
+	case <-time.After(2 * time.Second):
+		close(countingStore.getRelease)
+		t.Fatal("timed out waiting for singleflight cold tree walk to start")
+	}
+	// Let the remaining 63 goroutines pile onto the singleflight group.
+	time.Sleep(50 * time.Millisecond)
+	close(countingStore.getRelease)
+	wg.Wait()
+
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent AuthorizeTrees[%d] failed: %v", i, e)
+		}
+	}
+	// Each walk touches rootTreeKey once to probe + once inside ts.GetEntry + once inside ts.ListTree = 3 reads.
+	// Without singleflight, 64 concurrent walks would produce 64*3 = 192 reads.
+	if got := countingStore.rootGets.Load(); got > 4 {
+		t.Fatalf("expected singleflight to deduplicate 64 cold walks to 1 walk (<=4 root tree reads), got %d", got)
+	}
+
+	// 3. snapshotCache cap: inserting > 256 distinct snapshots must keep cache bounded at 256.
+	capSvc := &service.EdgeReadService{
+		Auth:        sfFixture.mem.Auth,
+		Blobs:       sfFixture.mem.Blobs,
+		Repository:  sfFixture.mem.Repository,
+		Slices:      sfFixture.mem.Slices,
+		ObjectStore: sfFixture.mem.Objects,
+		TokenKey:    sfFixture.tokenKey,
+		Now:         func() time.Time { return sfFixture.now },
+	}
+	for i := 0; i < 300; i++ {
+		c := service.EdgeReadClaims{
+			Account:    "sunny",
+			Slice:      "neo",
+			SliceID:    sfFixture.neoSlice.Id,
+			RootTreeID: "synthetic-root-" + strconv.Itoa(i),
+			Kind:       service.EdgeObjectKindTrees,
+		}
+		if _, err := capSvc.AuthorizeTrees(context.Background(), c, []string{sfFixture.neoTreeID}); err != nil {
+			t.Fatalf("AuthorizeTrees(%d): %v", i, err)
+		}
+	}
+	if got := capSvc.SnapshotCacheLen(); got != 256 {
+		t.Fatalf("SnapshotCacheLen() after 300 distinct snapshots = %d, want 256", got)
 	}
 }

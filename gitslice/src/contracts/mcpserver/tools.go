@@ -9,7 +9,6 @@ import (
 
 	"google.golang.org/grpc"
 
-	clientcache "gitslice.io/gitslice/client/cache"
 	"gitslice.io/gitslice/contracts/model"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
@@ -41,19 +40,22 @@ type BackendDeps struct {
 	Slices            SliceClient
 	Repo              RepositoryClient
 	Changesets        ChangesetClient
+	LandQueue         LandQueueClient // optional; enables queue-first land_changeset (also auto-detected on Changesets or Conn)
 	Checks            CheckClient
 	Stacks            StackClient
+	CodeIntel         CodeIntelClient     // optional; enables go_to_definition, symbol_hover, and semantic find_references
 	SymbolIndex       SymbolIndex         // optional; accelerates find_symbols and find_references via derived/sharded symbol indexes
 	CodeSearchIndex   CodeSearchIndex     // optional; accelerates search_code via stateless range-read trigram shards
 	DirectoryStats    DirectoryStatsIndex // optional; accelerates codebase_map with O(1) recursive fsnodes totals
 	AuthCtx           func(ctx context.Context) context.Context
-	Cache             *clientcache.ObjectCache
 	DefaultSlice      string
 	ResolveSliceRef   func(ctx context.Context, value string) (*corev1.SliceRef, error)
 	FetchSingle       func(ctx context.Context, slice *corev1.SliceRef, commitID, path string) ([]byte, bool, error)
 	FetchSingleAtTree func(ctx context.Context, slice *corev1.SliceRef, commitID, rootTreeID, path string) ([]byte, bool, error)
 	PrefetchToCache   func(ctx context.Context, slice *corev1.SliceRef, commitID string, targets []ReadTarget) (map[string][]byte, error)
+	HasCached         func(hash string) bool
 	ReadCached        func(hash string) ([]byte, bool, error)
+	WriteCached       func(data []byte) error
 	UploadEdits       func(ctx context.Context, slice *corev1.SliceRef, edits []*corev1.FileEdit, byHash map[string][]byte) error
 	LatestCheckRuns   func(runs []*corev1.CheckRun, patchsetID string) []*corev1.CheckRun
 	WebResourceURL    func(path string) string
@@ -101,7 +103,7 @@ func (b *Backend) Tools() []Tool {
 			Name:        "read_file",
 			Description: "Read a file from a slice at its latest commit. Text comes back as text (up to 512 KiB, truncated beyond, with start_line/end_line to read a part); a binary file is reported, not returned.",
 			InputSchema: Schema([]string{"path"}, map[string]any{
-				"path":       Str("Repository path, such as /acme/app/main.go, or relative to the slice's folder."),
+				"path":       Str("Depot path, such as //acme/app/main.go (or /acme/app/main.go), or relative to the slice's folder."),
 				"slice":      Str(sliceArg),
 				"start_line": map[string]any{"type": "integer", "description": "First line to return, 1-based."},
 				"end_line":   map[string]any{"type": "integer", "description": "Last line to return."},
@@ -162,11 +164,11 @@ func (b *Backend) Tools() []Tool {
 		},
 		{
 			Name:        "find_symbols",
-			Description: "Find commit-exact top-level and member symbol declarations (functions, methods, structs, interfaces, classes, types, consts) across a slice using Gitslice's derived per-tree symbol index when available (Go AST parser for .go files and language-aware matchers for TypeScript/JavaScript, Python, Rust, Java/C#/C/C++, and Protobuf).",
+			Description: "Find symbol declarations (functions, methods, structs, interfaces, traits, classes, enums, types, consts) across a slice. Queries compiler-precise SCIP indexes via CodeIntelService.SearchSymbols first (returning precision, canonical SCIP symbol, 1-based line/col, signature, and reference counts across all indexed languages), falling back cleanly to commit-exact searchshard/derived syntax indexes for unindexed slices or languages.",
 			InputSchema: Schema(nil, map[string]any{
 				"slice":             Str(sliceArg),
 				"commit":            Str("Optional commit id to inspect; defaults to current HEAD."),
-				"query":             Str("Optional symbol name or substring filter (case-insensitive; exact and prefix matches rank first)."),
+				"query":             Str("Optional symbol name or substring filter (case-insensitive; exact, prefix, and camelCase/snake_case matches rank first)."),
 				"kind":              map[string]any{"type": "string", "enum": []string{"function", "type", "struct", "interface", "class", "method", "const"}, "description": "Optional symbol kind filter."},
 				"path_prefix":       Str("Optional folder or file prefix inside the slice to narrow the search."),
 				"max_results":       map[string]any{"type": "integer", "description": "Maximum symbols to return (default 50, max 500)."},
@@ -175,14 +177,50 @@ func (b *Backend) Tools() []Tool {
 			Call: b.findSymbols,
 		},
 		{
+			Name:        "go_to_definition",
+			Description: "Jump to the definition(s) and implementation(s) of the symbol at a 1-based (path, line, col) position. Uses compiler-exact SCIP indexes when uploaded (precision=\"precise\"), ancestor diff-mapping on newer commits or draft changesets (\"precise_mapped\"), and zero-config import/scope-aware fallback (\"heuristic\").",
+			InputSchema: Schema([]string{"path", "line", "col"}, map[string]any{
+				"slice":        Str(sliceArg),
+				"commit":       Str("Optional commit id; defaults to current HEAD."),
+				"path":         Str("Depot path, such as //acme/app/main.go (or /acme/app/main.go), or relative to the slice's folder."),
+				"line":         map[string]any{"type": "integer", "description": "1-based line number."},
+				"col":          map[string]any{"type": "integer", "description": "1-based column number."},
+				"symbol_hint":  Str("Optional identifier hint at (line, col)."),
+				"changeset_id": Str("Optional draft changeset id for review navigation."),
+				"patchset_id":  Str("Optional draft patchset id (defaults to changeset's current patchset)."),
+			}),
+			Call: b.goToDefinition,
+		},
+		{
+			Name:        "symbol_hover",
+			Description: "Return type signature, documentation markdown, symbol kind, definitions, and reference count for the symbol at a 1-based (path, line, col) position (SCIP precise, ancestor diff-mapped, or zero-config import/scope-aware fallback).",
+			InputSchema: Schema([]string{"path", "line", "col"}, map[string]any{
+				"slice":        Str(sliceArg),
+				"commit":       Str("Optional commit id; defaults to current HEAD."),
+				"path":         Str("Depot path, such as //acme/app/main.go (or /acme/app/main.go), or relative to the slice's folder."),
+				"line":         map[string]any{"type": "integer", "description": "1-based line number."},
+				"col":          map[string]any{"type": "integer", "description": "1-based column number."},
+				"symbol_hint":  Str("Optional identifier hint at (line, col)."),
+				"changeset_id": Str("Optional draft changeset id for review navigation."),
+				"patchset_id":  Str("Optional draft patchset id (defaults to changeset's current patchset)."),
+			}),
+			Call: b.symbolHover,
+		},
+		{
 			Name:        "find_references",
-			Description: "Find commit-exact declarations, references/call sites, and imports of a symbol across a slice, backed by Gitslice's derived per-tree symbol/reference index with a bounded live-scan fallback.",
-			InputSchema: Schema([]string{"symbol"}, map[string]any{
+			Description: "Find references of a symbol across a slice. Pass (path, line, col) for semantic SCIP/diff-mapped/import-aware resolution via CodeIntelService, or pass symbol name to resolve unambiguous SCIP symbols precisely with automatic fallback to commit-exact searchshard/derived lookup.",
+			InputSchema: Schema(nil, map[string]any{
 				"slice":             Str(sliceArg),
 				"commit":            Str("Optional commit id to inspect; defaults to current HEAD."),
-				"symbol":            Str("Symbol or imported package/identifier name to find references for."),
-				"kind":              map[string]any{"type": "string", "enum": []string{"declaration", "reference", "import"}, "description": "Optional occurrence kind filter (default: all kinds)."},
-				"path_prefix":       Str("Optional folder or file prefix inside the slice to narrow the search."),
+				"symbol":            Str("Symbol or imported package/identifier name to find references for (required unless path+line+col are given)."),
+				"path":              Str("Optional file path for position-based semantic reference resolution (use with line and col)."),
+				"line":              map[string]any{"type": "integer", "description": "Optional 1-based line number for position-based semantic resolution."},
+				"col":               map[string]any{"type": "integer", "description": "Optional 1-based column number for position-based semantic resolution."},
+				"symbol_hint":       Str("Optional identifier hint at (line, col)."),
+				"changeset_id":      Str("Optional draft changeset id for position-based review navigation."),
+				"patchset_id":       Str("Optional draft patchset id (defaults to changeset's current patchset)."),
+				"kind":              map[string]any{"type": "string", "enum": []string{"declaration", "reference", "import"}, "description": "Optional occurrence kind filter for name-based lookup (default: all kinds)."},
+				"path_prefix":       Str("Optional folder or file prefix inside the slice to narrow name-based lookup."),
 				"case_sensitive":    map[string]any{"type": "boolean", "description": "Match symbol name case-sensitively (default true)."},
 				"max_results":       map[string]any{"type": "integer", "description": "Maximum references to return (default 100, max 500)."},
 				"max_files_scanned": map[string]any{"type": "integer", "description": "Safety cap on source files scanned during live fallback (default 500, max 2000)."},
@@ -254,7 +292,7 @@ func (b *Backend) Tools() []Tool {
 		{
 			Name: "validate_changeset",
 			Description: "Dry-run validate either an existing open changeset, a candidate set of edits, or both (dry-run overlay on an existing changeset) without mutating server state. " +
-				"Runs .gitslice/*.yaml schema validation (checks, hooks, automations, owners, merge, agent), checks slice path bounds and path overlaps against open changesets and active path intents, " +
+				"Runs .gitslice/config.yaml (and legacy .gitslice/*.yaml / .gitslice/automations/*.yaml) schema validation, checks slice path bounds and peer open-draft path overlaps, " +
 				"and reports current submit readiness (approvals, checks, conflicts, submit_blocked_reason) for an existing changeset.",
 			InputSchema: Schema(nil, map[string]any{
 				"changeset":        Str("Optional existing changeset id or handle to validate (and report submit readiness for)."),
@@ -277,8 +315,21 @@ func (b *Backend) Tools() []Tool {
 			Call: b.getChangeset,
 		},
 		{
+			Name: "land_changeset",
+			Description: "Queue-first land for a changeset: enqueues it in the land queue to auto-merge as soon as required checks and approvals pass (with status and cancel queries). " +
+				"Falls back to direct submit_changeset on older servers that do not expose the land queue.",
+			InputSchema: Schema([]string{"changeset"}, map[string]any{
+				"changeset":       Str("Changeset id or handle."),
+				"auto_merge":      map[string]any{"type": "boolean", "description": "Allow automatic merge/rebase onto the latest base if stale (default true)."},
+				"wait_for_checks": map[string]any{"type": "boolean", "description": "Keep queued while required checks are still running (default true)."},
+				"status":          map[string]any{"type": "boolean", "description": "Query the changeset's current land queue status instead of enqueueing."},
+				"cancel":          map[string]any{"type": "boolean", "description": "Cancel an active land queue entry for this changeset."},
+			}),
+			Call: b.landChangeset,
+		},
+		{
 			Name:        "submit_changeset",
-			Description: "Submit a changeset. If it is refused, the answer says why (status blocked, blocked_reason) and the changeset stays open.",
+			Description: "Submit a changeset directly. Prefer land_changeset for queue-first auto-merge. If refused, the answer says why (status blocked, blocked_reason) and the changeset stays open.",
 			InputSchema: Schema([]string{"changeset"}, map[string]any{
 				"changeset": Str("Changeset id or handle."),
 			}),
@@ -378,24 +429,30 @@ func (b *Backend) fetchSingle(ctx context.Context, slice *corev1.SliceRef, commi
 	return nil, false, newUserError("file_read_unavailable", "file reads are not configured on this MCP server", "")
 }
 
-// RepoPath makes p a repository path: absolute as given, or inside the slice's
-// folder when the slice has one.
+// RepoPath makes p an internal canonical repository path: accepting either
+// //account/path or /account/path as given, or joining relative paths inside
+// the slice's single included folder.
 func (s Slice) RepoPath(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if strings.HasPrefix(p, "/") {
 		return path.Clean(p), nil
 	}
 	if len(s.Included) != 1 {
+		formatted := model.FormatDepotPaths(s.Included)
 		if p == "" {
-			return "", newUserError("path_required", "this slice has several folders; name one", "Use an absolute path such as "+strings.Join(s.Included, " or ")+".")
+			return "", newUserError("path_required", "this slice has several folders; name one", "Use a depot path such as "+strings.Join(formatted, " or ")+".")
 		}
-		return "", newUserError("absolute_path_required", "use an absolute path in a slice with several folders", "Such as "+strings.Join(s.Included, " or ")+".")
+		return "", newUserError("absolute_path_required", "use a depot path in a slice with several folders", "Such as "+strings.Join(formatted, " or ")+".")
 	}
 	return path.Clean(path.Join(s.Included[0], p)), nil
 }
 
-func (b *Backend) head(ctx context.Context) (string, error) {
-	ref, err := b.repo().GetRef(b.ctx(ctx), &corev1.GetRefRequest{RefName: model.DefaultTargetRef})
+func (b *Backend) head(ctx context.Context, sliceRef *corev1.SliceRef) (string, error) {
+	req := &corev1.GetRefRequest{
+		RefName: model.DefaultTargetRef,
+		Slice:   sliceRef,
+	}
+	ref, err := b.repo().GetRef(b.ctx(ctx), req)
 	if err != nil {
 		return "", err
 	}

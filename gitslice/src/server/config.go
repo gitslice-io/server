@@ -17,9 +17,11 @@ import (
 	"gitslice.io/gitslice/server/internal/auth/clerk"
 	"gitslice.io/gitslice/server/internal/auth/oidc"
 	"gitslice.io/gitslice/server/internal/clusterbus"
+	"gitslice.io/gitslice/server/internal/derived"
 	"gitslice.io/gitslice/server/internal/objectstore/r2"
 	"gitslice.io/gitslice/server/internal/outbound"
 	"gitslice.io/gitslice/server/internal/qos"
+	"gitslice.io/gitslice/server/internal/searchshard"
 	"gitslice.io/gitslice/server/internal/secretbox"
 	"gitslice.io/gitslice/server/storage"
 )
@@ -36,6 +38,7 @@ type Config struct {
 	QoS          qos.Config
 	Integrations IntegrationsConfig
 	Cluster      ClusterConfig
+	ClientPolicy ClientPolicyConfig
 }
 
 // ClusterConfig controls multi-replica High Availability behavior: cross-pod
@@ -124,16 +127,28 @@ type StorageConfig struct {
 	ReadDatabaseURL string
 	// ReadMaxOpenConns caps open connections on the read-replica pool
 	// (GITSLICE_READ_DB_MAX_OPEN_CONNS). Zero uses the backend default.
-	ReadMaxOpenConns   int
-	RunMigrations      bool
-	ObjectStoreType    string
-	ObjectStoreRoot    string
-	RequireR2          bool
-	ObjectCacheBytes   int64
+	ReadMaxOpenConns int
+	RunMigrations    bool
+	ObjectStoreType  string
+	ObjectStoreRoot  string
+	// ObjectStoreOverlayDir optionally layers a writable local filesystem
+	// overlay over the configured object store (treating R2/backing storage as
+	// strictly read-only) for isolated staging migration rehearsals
+	// (GITSLICE_STAGING_OBJECT_OVERLAY_DIR).
+	ObjectStoreOverlayDir string
+	// ExpectedDatabase optionally asserts the connected SQL database name inside
+	// openInfra before any migration or command executes (fail-closed guard;
+	// required whenever ObjectStoreOverlayDir is set).
+	ExpectedDatabase string
+	RequireR2        bool
+	ObjectCacheBytes int64
+	// DerivedCacheBytes bounds the total estimated in-memory byte budget across
+	// derived.Manager's LRU caches (GITSLICE_DERIVED_CACHE_BYTES; default 128 MiB).
+	DerivedCacheBytes  int64
 	ObjectStoreLatency time.Duration
 	R2                 r2.Config
 	// TreeFormat selects the Merkle tree node format written on mutations
-	// (GITSLICE_TREE_FORMAT: "auto" (default), "v1", or "v2").
+	// (GITSLICE_TREE_FORMAT: "v2" (default), "auto", or "v1").
 	TreeFormat string
 	// TreeMaxFlatEntries sets the directory entry threshold above which "auto"
 	// and "v2" modes write chunked binary gitslice.tree.v2 Prolly-tree nodes
@@ -143,12 +158,15 @@ type StorageConfig struct {
 	// LRU cache in entries (GITSLICE_PACKED_LOC_CACHE_SIZE; default 524288).
 	PackedLocCacheSize int
 	GitCacheRoot       string
-	GitCacheMaxBytes   int64
-	SecretsKey         string
-	RequireSecretsKey  bool
+	// GitCacheMaxBytes caps the on-disk Git projection cache size
+	// (GITSLICE_GIT_CACHE_MAX_BYTES; default 4 GiB in ConfigFromEnv, 0 disables eviction).
+	GitCacheMaxBytes  int64
+	SecretsKey        string
+	RequireSecretsKey bool
 	// PerAccountRefs initializes newly created accounts with an isolated
 	// refs/accounts/<account>/main ref instead of sharing refs/global/main
-	// (GITSLICE_PER_ACCOUNT_REFS=1; default false).
+	// (GITSLICE_PER_ACCOUNT_REFS; default true in ConfigFromEnv; set to
+	// 0/false/no/off to disable).
 	PerAccountRefs bool
 }
 
@@ -167,10 +185,6 @@ type AuthConfig struct {
 	// (GITSLICE_OPERATOR_SUBJECTS: subject ids separated by commas,
 	// semicolons or spaces).
 	OperatorSubjects []string
-	// FeedbackAccount is the account whose owners and admins read and answer
-	// feedback, with the operators (GITSLICE_FEEDBACK_ACCOUNT; default
-	// gitslice, "none" for operators only).
-	FeedbackAccount string
 }
 
 // WorkersConfig tunes batch sizes, polling intervals, backoff caps, and
@@ -184,7 +198,10 @@ type WorkersConfig struct {
 	IndexBackoffMax       time.Duration
 	DisableAsyncPublisher bool
 	DisableIndexWorker    bool
-	DisableBlameWarmer    bool
+	// DisableBlameWarmer disables eager background blame warming in favor of
+	// lazy on-demand blame (GITSLICE_DISABLE_BLAME_WARMER; default true in
+	// ConfigFromEnv; set to 0/false/no/off to enable the eager warmer).
+	DisableBlameWarmer bool
 	// DisableSearchShard turns off stateless searchshard indexing and query
 	// acceleration (GITSLICE_DISABLE_SEARCHSHARD=1).
 	DisableSearchShard bool
@@ -200,6 +217,32 @@ type WorkersConfig struct {
 	// for files uploaded before ids were recorded. It reads every such file
 	// once, so it is off until asked for.
 	GitBlobBackfill bool
+	// PackCompactEnabled turns on periodic lease-coordinated packfile
+	// compaction (GITSLICE_PACK_COMPACT_ENABLED; default true, set =0 to disable).
+	PackCompactEnabled bool
+	// PackCompactDryRun computes packfile compaction stats without rewriting
+	// or deleting packs (GITSLICE_PACK_COMPACT_DRY_RUN=1; default false).
+	PackCompactDryRun bool
+	// PackCompactInterval controls how often packfile compaction runs
+	// (GITSLICE_PACK_COMPACT_INTERVAL; default 6h).
+	PackCompactInterval time.Duration
+	// PackCompactMinLiveRatio is the live-byte ratio threshold in (0, 1] below
+	// which a packfile is rewritten (GITSLICE_PACK_COMPACT_MIN_LIVE_RATIO;
+	// default 0.50).
+	PackCompactMinLiveRatio float64
+	// SearchGCEnabled turns on periodic lease-coordinated search shard garbage
+	// collection (GITSLICE_SEARCH_GC_ENABLED; default true, set =0 to disable).
+	SearchGCEnabled bool
+	// SearchGCDryRun computes search shard GC stats without deleting any
+	// objects (GITSLICE_SEARCH_GC_DRY_RUN=1; default false).
+	SearchGCDryRun bool
+	// SearchGCInterval controls how often search shard GC runs
+	// (GITSLICE_SEARCH_GC_INTERVAL; default 6h).
+	SearchGCInterval time.Duration
+	// SearchGCGracePeriod protects recently written search shards, manifests,
+	// and commit pointers from reclamation (GITSLICE_SEARCH_GC_GRACE_PERIOD;
+	// default 24h).
+	SearchGCGracePeriod time.Duration
 }
 
 // RateLimitConfig configures per-subject RPC and per-IP HTTP rate limiting.
@@ -247,6 +290,11 @@ type IntegrationsConfig struct {
 	// for when checks are queued (GITSLICE_CI_RUNNER_DAEMONS): they count as
 	// reachable with no runner running.
 	CIRunnerDaemons []string
+	// EnableSliceWorkflowBindings enables Stage 4 slice-bound workflow
+	// evaluation, cross-folder grant enforcement, and off-spine slice event
+	// dispatch independently of the Stage 2 read-only catalog
+	// (GITSLICE_ENABLE_SLICE_WORKFLOW_BINDINGS; default true).
+	EnableSliceWorkflowBindings bool
 }
 
 // ConfigFromEnv populates a [Config] from GITSLICE_* and provider environment
@@ -267,25 +315,28 @@ func ConfigFromEnv() Config {
 			OutboundUseProxy:            envEnabled(os.Getenv("GITSLICE_OUTBOUND_USE_PROXY")),
 		},
 		Storage: StorageConfig{
-			DatabaseDriver:     strings.ToLower(strings.TrimSpace(os.Getenv("GITSLICE_DATABASE_DRIVER"))),
-			DatabaseURL:        os.Getenv("GITSLICE_DATABASE_URL"),
-			ReadDatabaseURL:    strings.TrimSpace(os.Getenv("GITSLICE_READ_DATABASE_URL")),
-			ReadMaxOpenConns:   intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_READ_DB_MAX_OPEN_CONNS")), 0),
-			RunMigrations:      os.Getenv("GITSLICE_RUN_MIGRATIONS") != "0",
-			ObjectStoreType:    os.Getenv("OBJECT_STORE_TYPE"),
-			ObjectStoreRoot:    os.Getenv("GITSLICE_OBJECT_STORE_ROOT"),
-			RequireR2:          os.Getenv("GITSLICE_REQUIRE_R2") == "1" || os.Getenv("GITSLICE_REQUIRE_DURABLE_STORE") == "1",
-			ObjectCacheBytes:   int64ValueOrDefault(os.Getenv("GITSLICE_OBJECT_CACHE_BYTES"), 256<<20),
-			ObjectStoreLatency: millisecondsDuration(os.Getenv("GITSLICE_OBJECT_STORE_LATENCY_MS")),
-			R2:                 r2.ConfigFromEnv(),
-			TreeFormat:         strings.ToLower(strings.TrimSpace(os.Getenv("GITSLICE_TREE_FORMAT"))),
-			TreeMaxFlatEntries: intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_TREE_MAX_FLAT_ENTRIES")), treestore.DefaultMaxFlatLeafEntries),
-			PackedLocCacheSize: intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_PACKED_LOC_CACHE_SIZE")), packed.DefaultLocCacheSize),
-			GitCacheRoot:       os.Getenv("GITSLICE_GIT_CACHE_ROOT"),
-			GitCacheMaxBytes:   int64ValueOrDefault(os.Getenv("GITSLICE_GIT_CACHE_MAX_BYTES"), 0),
-			SecretsKey:         os.Getenv("GITSLICE_SECRETS_KEY"),
-			RequireSecretsKey:  os.Getenv("GITSLICE_REQUIRE_SECRETS_KEY") == "1",
-			PerAccountRefs:     envEnabled(os.Getenv("GITSLICE_PER_ACCOUNT_REFS")),
+			DatabaseDriver:        strings.ToLower(strings.TrimSpace(os.Getenv("GITSLICE_DATABASE_DRIVER"))),
+			DatabaseURL:           os.Getenv("GITSLICE_DATABASE_URL"),
+			ReadDatabaseURL:       strings.TrimSpace(os.Getenv("GITSLICE_READ_DATABASE_URL")),
+			ReadMaxOpenConns:      intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_READ_DB_MAX_OPEN_CONNS")), 0),
+			RunMigrations:         os.Getenv("GITSLICE_RUN_MIGRATIONS") != "0",
+			ObjectStoreType:       os.Getenv("OBJECT_STORE_TYPE"),
+			ObjectStoreRoot:       os.Getenv("GITSLICE_OBJECT_STORE_ROOT"),
+			ObjectStoreOverlayDir: strings.TrimSpace(os.Getenv("GITSLICE_STAGING_OBJECT_OVERLAY_DIR")),
+			ExpectedDatabase:      strings.TrimSpace(os.Getenv("GITSLICE_EXPECTED_DATABASE")),
+			RequireR2:             os.Getenv("GITSLICE_REQUIRE_R2") == "1" || os.Getenv("GITSLICE_REQUIRE_DURABLE_STORE") == "1",
+			ObjectCacheBytes:      int64ValueOrDefault(os.Getenv("GITSLICE_OBJECT_CACHE_BYTES"), 256<<20),
+			DerivedCacheBytes:     int64ValueOrDefault(os.Getenv("GITSLICE_DERIVED_CACHE_BYTES"), derived.DefaultMaxCacheBytes),
+			ObjectStoreLatency:    millisecondsDuration(os.Getenv("GITSLICE_OBJECT_STORE_LATENCY_MS")),
+			R2:                    r2.ConfigFromEnv(),
+			TreeFormat:            valueOrDefault(strings.ToLower(strings.TrimSpace(os.Getenv("GITSLICE_TREE_FORMAT"))), "v2"),
+			TreeMaxFlatEntries:    intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_TREE_MAX_FLAT_ENTRIES")), treestore.DefaultMaxFlatLeafEntries),
+			PackedLocCacheSize:    intValueOrDefault(strings.TrimSpace(os.Getenv("GITSLICE_PACKED_LOC_CACHE_SIZE")), packed.DefaultLocCacheSize),
+			GitCacheRoot:          os.Getenv("GITSLICE_GIT_CACHE_ROOT"),
+			GitCacheMaxBytes:      int64ValueOrDefault(os.Getenv("GITSLICE_GIT_CACHE_MAX_BYTES"), 4<<30),
+			SecretsKey:            os.Getenv("GITSLICE_SECRETS_KEY"),
+			RequireSecretsKey:     os.Getenv("GITSLICE_REQUIRE_SECRETS_KEY") == "1",
+			PerAccountRefs:        envBoolOrDefault(os.Getenv("GITSLICE_PER_ACCOUNT_REFS"), true),
 		},
 		Auth: AuthConfig{
 			Provider:           os.Getenv("AUTH_PROVIDER"),
@@ -295,7 +346,6 @@ func ConfigFromEnv() Config {
 			AgentSignupEnabled: envEnabled(os.Getenv("GITSLICE_AGENT_SIGNUP_ENABLED")),
 			AgentSignupPerHour: intValueOrDefault(os.Getenv("GITSLICE_AGENT_SIGNUP_PER_HOUR"), 5),
 			OperatorSubjects:   splitList(os.Getenv("GITSLICE_OPERATOR_SUBJECTS")),
-			FeedbackAccount:    feedbackAccount(os.Getenv("GITSLICE_FEEDBACK_ACCOUNT")),
 		},
 		Workers: WorkersConfig{
 			PublishBatchSize:        intValueOrDefault(os.Getenv("GITSLICE_PUBLISH_BATCH_SIZE"), 128),
@@ -306,12 +356,20 @@ func ConfigFromEnv() Config {
 			IndexBackoffMax:         time.Duration(intValueOrDefault(os.Getenv("GITSLICE_INDEX_BACKOFF_MAX_MS"), 60000)) * time.Millisecond,
 			DisableAsyncPublisher:   os.Getenv("GITSLICE_DISABLE_ASYNC_PUBLISHER") == "1",
 			DisableIndexWorker:      os.Getenv("GITSLICE_DISABLE_INDEX_WORKER") == "1",
-			DisableBlameWarmer:      os.Getenv("GITSLICE_DISABLE_BLAME_WARMER") == "1",
+			DisableBlameWarmer:      envBoolOrDefault(os.Getenv("GITSLICE_DISABLE_BLAME_WARMER"), true),
 			DisableSearchShard:      os.Getenv("GITSLICE_DISABLE_SEARCHSHARD") == "1",
 			SearchShardTOCCacheSize: intValueOrDefault(os.Getenv("GITSLICE_SEARCHSHARD_TOC_CACHE_SIZE"), 128),
 			SearchShardTargetBytes:  int64ValueOrDefault(os.Getenv("GITSLICE_SEARCHSHARD_TARGET_BYTES"), 16<<20),
 			SearchShardMaxAutoFiles: intValueOrDefault(os.Getenv("GITSLICE_SEARCHSHARD_MAX_AUTO_FILES"), 50000),
 			GitBlobBackfill:         os.Getenv("GITSLICE_GIT_BLOB_BACKFILL") == "1",
+			PackCompactEnabled:      envBoolOrDefault(os.Getenv("GITSLICE_PACK_COMPACT_ENABLED"), true),
+			PackCompactDryRun:       envEnabled(os.Getenv("GITSLICE_PACK_COMPACT_DRY_RUN")),
+			PackCompactInterval:     durationOrDefault(os.Getenv("GITSLICE_PACK_COMPACT_INTERVAL"), defaultPackCompactInterval),
+			PackCompactMinLiveRatio: floatValueOrDefault(os.Getenv("GITSLICE_PACK_COMPACT_MIN_LIVE_RATIO"), packed.DefaultCompactMinLiveRatio),
+			SearchGCEnabled:         envBoolOrDefault(os.Getenv("GITSLICE_SEARCH_GC_ENABLED"), true),
+			SearchGCDryRun:          envBoolOrDefault(os.Getenv("GITSLICE_SEARCH_GC_DRY_RUN"), false),
+			SearchGCInterval:        positiveDurationOrDefault(os.Getenv("GITSLICE_SEARCH_GC_INTERVAL"), defaultSearchGCInterval),
+			SearchGCGracePeriod:     positiveDurationOrDefault(os.Getenv("GITSLICE_SEARCH_GC_GRACE_PERIOD"), searchshard.DefaultGCGracePeriod),
 		},
 		RateLimit: RateLimitConfig{
 			Disabled: os.Getenv("GITSLICE_RATELIMIT_DISABLED") == "1",
@@ -329,19 +387,25 @@ func ConfigFromEnv() Config {
 		},
 		QoS: qos.ConfigFromEnv(),
 		Integrations: IntegrationsConfig{
-			MetricsToken:             os.Getenv("GITSLICE_METRICS_TOKEN"),
-			RequireMetricsToken:      os.Getenv("GITSLICE_REQUIRE_METRICS_TOKEN") == "1",
-			PostHogAPIKey:            os.Getenv("GITSLICE_POSTHOG_API_KEY"),
-			PostHogHost:              os.Getenv("GITSLICE_POSTHOG_HOST"),
-			PostHogEnvironment:       os.Getenv("GITSLICE_POSTHOG_ENV"),
-			AutomationDispatchURL:    firstNonEmptyEnv("GITSLICE_AUTOMATION_DISPATCH_URL", "GITSLICE_TRIGGER_DISPATCH_URL"),
-			AutomationDispatchSecret: firstNonEmptyEnv("GITSLICE_AUTOMATION_DISPATCH_SECRET", "GITSLICE_TRIGGER_DISPATCH_SECRET"),
-			CallbackBaseURL:          os.Getenv("GITSLICE_CALLBACK_BASE_URL"),
-			DoorbellURL:              os.Getenv("GITSLICE_DOORBELL_URL"),
-			DoorbellSecret:           os.Getenv("GITSLICE_DOORBELL_SECRET"),
-			CIRunnerDaemons:          splitList(os.Getenv("GITSLICE_CI_RUNNER_DAEMONS")),
+			MetricsToken:                os.Getenv("GITSLICE_METRICS_TOKEN"),
+			RequireMetricsToken:         os.Getenv("GITSLICE_REQUIRE_METRICS_TOKEN") == "1",
+			PostHogAPIKey:               os.Getenv("GITSLICE_POSTHOG_API_KEY"),
+			PostHogHost:                 os.Getenv("GITSLICE_POSTHOG_HOST"),
+			PostHogEnvironment:          os.Getenv("GITSLICE_POSTHOG_ENV"),
+			AutomationDispatchURL:       firstNonEmptyEnv("GITSLICE_AUTOMATION_DISPATCH_URL", "GITSLICE_TRIGGER_DISPATCH_URL"),
+			AutomationDispatchSecret:    firstNonEmptyEnv("GITSLICE_AUTOMATION_DISPATCH_SECRET", "GITSLICE_TRIGGER_DISPATCH_SECRET"),
+			CallbackBaseURL:             os.Getenv("GITSLICE_CALLBACK_BASE_URL"),
+			DoorbellURL:                 os.Getenv("GITSLICE_DOORBELL_URL"),
+			DoorbellSecret:              os.Getenv("GITSLICE_DOORBELL_SECRET"),
+			CIRunnerDaemons:             splitList(os.Getenv("GITSLICE_CI_RUNNER_DAEMONS")),
+			EnableSliceWorkflowBindings: envBoolOrDefault(os.Getenv("GITSLICE_ENABLE_SLICE_WORKFLOW_BINDINGS"), true),
 		},
 		Cluster: clusterConfigFromEnv(),
+		ClientPolicy: ClientPolicyConfig{
+			WarnCLIVersion:     strings.TrimSpace(os.Getenv("GITSLICE_WARN_CLI_VERSION")),
+			MinCLIVersion:      strings.TrimSpace(os.Getenv("GITSLICE_MIN_CLI_VERSION")),
+			DeprecationMessage: strings.TrimSpace(os.Getenv("GITSLICE_CLI_DEPRECATION_MESSAGE")),
+		},
 	}
 }
 
@@ -366,6 +430,20 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Workers.IndexBackoffMax <= 0 {
 		c.Workers.IndexBackoffMax = 60 * time.Second
+	}
+	if c.Workers.PackCompactInterval <= 0 {
+		c.Workers.PackCompactInterval = defaultPackCompactInterval
+	}
+	if c.Workers.PackCompactMinLiveRatio <= 0 {
+		c.Workers.PackCompactMinLiveRatio = packed.DefaultCompactMinLiveRatio
+	} else if c.Workers.PackCompactMinLiveRatio > 1 {
+		c.Workers.PackCompactMinLiveRatio = 1
+	}
+	if c.Workers.SearchGCInterval <= 0 {
+		c.Workers.SearchGCInterval = defaultSearchGCInterval
+	}
+	if c.Workers.SearchGCGracePeriod <= 0 {
+		c.Workers.SearchGCGracePeriod = searchshard.DefaultGCGracePeriod
 	}
 }
 
@@ -474,6 +552,12 @@ func (c Config) Validate() error {
 	if c.Storage.PackedLocCacheSize < 0 {
 		return fmt.Errorf("GITSLICE_PACKED_LOC_CACHE_SIZE must be non-negative")
 	}
+	if c.Storage.DerivedCacheBytes < 0 {
+		return fmt.Errorf("GITSLICE_DERIVED_CACHE_BYTES must be non-negative")
+	}
+	if c.Storage.GitCacheMaxBytes < 0 {
+		return fmt.Errorf("GITSLICE_GIT_CACHE_MAX_BYTES must be non-negative")
+	}
 	// In production the object store must be durable S3/R2. GITSLICE_REQUIRE_DURABLE_STORE=1
 	// (or GITSLICE_REQUIRE_R2=1) makes a non-durable store a hard startup failure so a config
 	// slip can't silently route writes to the ephemeral filesystem store.
@@ -497,6 +581,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := outbound.ValidatePolicy(c.outboundPolicy()); err != nil {
+		return err
+	}
+	if err := c.ClientPolicy.Validate(); err != nil {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Auth.Provider)) {
@@ -580,6 +667,24 @@ func envEnabled(value string) bool {
 	}
 }
 
+func envBoolOrDefault(value string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(value))
+	if raw == "" {
+		return fallback
+	}
+	switch raw {
+	case "yes", "on":
+		return true
+	case "no", "off":
+		return false
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
 func intValueOrDefault(value string, fallback int) int {
 	if value == "" {
 		return fallback
@@ -631,19 +736,6 @@ func splitList(value string) []string {
 	return strings.FieldsFunc(value, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
 	})
-}
-
-// feedbackAccount reads GITSLICE_FEEDBACK_ACCOUNT: unset means gitslice, and
-// "none" means no account, so only operators read feedback.
-func feedbackAccount(value string) string {
-	value = strings.TrimSpace(value)
-	switch value {
-	case "":
-		return "gitslice"
-	case "none":
-		return ""
-	}
-	return value
 }
 
 func clusterConfigFromEnv() ClusterConfig {
@@ -738,6 +830,18 @@ func durationOrDefault(value string, fallback time.Duration) time.Duration {
 	}
 	d, err := time.ParseDuration(value)
 	if err != nil || d < 0 {
+		return fallback
+	}
+	return d
+}
+
+func positiveDurationOrDefault(value string, fallback time.Duration) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d <= 0 {
 		return fallback
 	}
 	return d

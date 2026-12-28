@@ -3,14 +3,16 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
 	"gitslice.io/gitslice/proto/core/v1"
-	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/gitmirror"
 	"gitslice.io/gitslice/server/internal/analytics"
 	"gitslice.io/gitslice/server/internal/authz"
+	"gitslice.io/gitslice/server/service/internal/svckit"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,6 +39,8 @@ type AuthService struct {
 	// GitHubUserVerifier overrides live GitHub token verification in tests.
 	// Nil verifies against the real GitHub REST API via outbound.Policy.
 	GitHubUserVerifier func(ctx context.Context, host, token string) (*gitmirror.GitHubUserInfo, error)
+
+	watch *notification.WatchHub
 }
 
 // ClerkUserDirectory looks up a Clerk user's verified email addresses.
@@ -102,7 +106,15 @@ func (s *AuthService) GetAuthStatus(ctx context.Context, req *corev1.GetAuthStat
 	if err != nil {
 		return nil, err
 	}
-	return &corev1.GetAuthStatusResponse{SubjectId: subjectID, Accounts: accounts, NeedsUsername: username == "", Memberships: memberships}, nil
+	needsUsername := username == ""
+	if needsUsername && len(accounts) > 0 {
+		if subjects, subErr := s.Auth.SubjectsByIDs(ctx, []string{subjectID}); subErr == nil {
+			if subj, ok := subjects[subjectID]; ok && subj.Kind == "agent" {
+				needsUsername = false
+			}
+		}
+	}
+	return &corev1.GetAuthStatusResponse{SubjectId: subjectID, Accounts: accounts, NeedsUsername: needsUsername, Memberships: memberships}, nil
 }
 
 // memberships describes each of the subject's accounts: the subject's own
@@ -425,6 +437,139 @@ func (s *AuthService) CreateDelegatedAgent(ctx context.Context, req *corev1.Crea
 	}, nil
 }
 
+// EnrollAgent directly enrolls an agent inside an account owned or administered
+// by the caller without creating a separate personal <agent>/home account or
+// claim flow, optionally grants slice memberships, and mints a scoped
+// capability API key.
+func (s *AuthService) EnrollAgent(ctx context.Context, req *corev1.EnrollAgentRequest) (*corev1.EnrollAgentResponse, error) {
+	subjectID, err := requireSubject(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireUnrestrictedKey(ctx, subjectID); err != nil {
+		return nil, err
+	}
+	subjects, err := s.Auth.SubjectsByIDs(ctx, []string{subjectID})
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	subj, ok := subjects[subjectID]
+	if !ok {
+		return nil, status.Error(codes.Unauthenticated, "subject not found")
+	}
+	if subj.Kind != "user" {
+		return nil, status.Error(codes.PermissionDenied, "only human users can enroll agents")
+	}
+
+	account := strings.TrimSpace(req.GetAccount())
+	if account == "" {
+		personal, err := newSubjectDirectory(s.Auth).username(ctx, subjectID)
+		if err != nil {
+			return nil, grpcError(err)
+		}
+		account = strings.TrimSpace(personal)
+		if account == "" {
+			if slugs, slugErr := s.Auth.ListSubjectAccountSlugs(ctx, subjectID); slugErr == nil && len(slugs) > 0 {
+				account = slugs[0]
+			}
+		}
+	}
+	account, err = normalizeServiceSlug(account, "account")
+	if err != nil {
+		return nil, err
+	}
+	if err := authorizeAccount(ctx, s.Auth, subjectID, account, authz.ActionAdmin); err != nil {
+		return nil, err
+	}
+
+	role, err := storage.NormalizeEnrollAgentRole(req.GetRole())
+	if err != nil {
+		return nil, grpcError(err)
+	}
+
+	const maxAPIKeyExpirySeconds = math.MaxInt64 / int64(time.Second)
+	if req.GetExpiresInSeconds() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "expires_in_seconds must be positive")
+	}
+	if req.GetExpiresInSeconds() > maxAPIKeyExpirySeconds {
+		return nil, status.Errorf(codes.InvalidArgument, "expires_in_seconds must be %d or less", maxAPIKeyExpirySeconds)
+	}
+	if req.GetMaxChangesets() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "max_changesets must be non-negative")
+	}
+	var expiresAt time.Time
+	if req.GetExpiresInSeconds() > 0 {
+		expiresAt = time.Now().UTC().Add(time.Duration(req.GetExpiresInSeconds()) * time.Second)
+	}
+
+	var (
+		sliceIDs       []string
+		hasSliceScope  bool
+		resolvedSlices []*corev1.Slice
+	)
+	if len(req.GetSlices()) > 0 {
+		if s.Slices == nil {
+			return nil, status.Error(codes.Internal, "slice store is not configured")
+		}
+		seen := make(map[string]struct{}, len(req.GetSlices()))
+		for _, raw := range req.GetSlices() {
+			sliceAccount, sliceSlug, ok := storage.SplitSliceHandle(raw)
+			if !ok {
+				return nil, status.Errorf(codes.InvalidArgument, "invalid slice %q: expected <account>/<slice>", raw)
+			}
+			ref, err := normalizeServiceSliceRef(&corev1.SliceRef{Account: sliceAccount, Slice: sliceSlug})
+			if err != nil {
+				return nil, err
+			}
+			slice, err := resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, ref, authz.ActionManageMembers)
+			if err != nil {
+				return nil, err
+			}
+			if _, dup := seen[slice.GetId()]; dup {
+				continue
+			}
+			seen[slice.GetId()] = struct{}{}
+			sliceIDs = append(sliceIDs, slice.GetId())
+			resolvedSlices = append(resolvedSlices, slice)
+		}
+		hasSliceScope = true
+	}
+
+	writePaths, err := resolveRequestedKeyWritePaths(req.GetWritePaths(), resolvedSlices)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := s.Auth.EnrollAgent(ctx, storage.EnrollAgentInput{
+		ActorID:        subjectID,
+		Account:        account,
+		Name:           req.GetName(),
+		DisplayName:    req.GetDisplayName(),
+		Role:           role,
+		SliceIDs:       sliceIDs,
+		HasSliceScope:  hasSliceScope,
+		WritePathGlobs: writePaths,
+		MaxChangesets:  req.GetMaxChangesets(),
+		ExpiresAt:      expiresAt,
+	})
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	expiresAtStr := ""
+	if !res.Key.ExpiresAt.IsZero() {
+		expiresAtStr = res.Key.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	return &corev1.EnrollAgentResponse{
+		AgentSubjectId: res.AgentSubjectID,
+		Username:       res.Username,
+		Account:        res.Account,
+		Role:           res.Role,
+		ApiKey:         res.Secret,
+		KeyId:          res.Key.ID,
+		ExpiresAt:      expiresAtStr,
+	}, nil
+}
+
 // refreshVerifiedEmails syncs the caller's verified emails from Clerk. Service
 // token subjects record theirs at sign-in; other subjects have none.
 func (s *AuthService) refreshVerifiedEmails(ctx context.Context, subjectID string) error {
@@ -449,26 +594,17 @@ func (s *AuthService) refreshVerifiedEmails(ctx context.Context, subjectID strin
 }
 
 func requireSubject(ctx context.Context) (string, error) {
-	subjectID, ok := authctx.SubjectID(ctx)
-	if !ok {
-		return "", status.Error(codes.Unauthenticated, "missing subject")
-	}
-	return subjectID, nil
+	return svckit.RequireSubject(ctx)
 }
 
 func optionalSubject(ctx context.Context) string {
-	subjectID, _ := authctx.SubjectID(ctx)
-	return subjectID
+	return svckit.OptionalSubject(ctx)
 }
 
 func hasRestrictedKey(ctx context.Context, subjectID string) bool {
-	p, ok := authctx.PrincipalFrom(ctx)
-	return ok && strings.TrimSpace(p.SubjectID) == strings.TrimSpace(subjectID) && p.HasKeyGrant()
+	return svckit.HasRestrictedKey(ctx, subjectID)
 }
 
 func requireUnrestrictedKey(ctx context.Context, subjectID string) error {
-	if hasRestrictedKey(ctx, subjectID) {
-		return status.Error(codes.PermissionDenied, "scoped or role-capped API keys cannot perform account-wide actions")
-	}
-	return nil
+	return svckit.RequireUnrestrictedKey(ctx, subjectID)
 }

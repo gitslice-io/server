@@ -34,6 +34,35 @@ const (
 	// KindNotification wakes live WatchEvents / Connect inbox subscribers for
 	// Target (recipient subject ID) when a notification is created.
 	KindNotification = "notification.created"
+	// KindSliceEvent wakes live WatchEvents / Connect subscribers watching
+	// Target (<account>/<slice>) when slice-scoped entities (changesets, reviews,
+	// issues, releases, git mirrors, or slice automations) change.
+	KindSliceEvent = "slice.event"
+	// KindRunnerEvent wakes live WatchEvents / Connect subscribers watching
+	// Target (<account>) when a runner daemon registers, changes status, or
+	// updates metadata/cache/labels.
+	KindRunnerEvent = "runner.event"
+	// KindAccountAutomationEvent wakes live WatchEvents / Connect subscribers
+	// watching Target (<account>) via account_automations when a top-level
+	// automation run is created or transitions status. Ref carries
+	// "<kind>|<run_id>".
+	KindAccountAutomationEvent = "account.automation"
+	// KindRunLog wakes live WatchEvents / Connect subscribers tailing incremental
+	// logs for Target (<run_id>). Payload stays compact; peer replicas read new
+	// log chunks from durable storage.
+	KindRunLog = "run.log"
+	// KindCLIReleaseReady broadcasts a newly published gs CLI release tag
+	// (Target) so every replica pushes CliUpdateAvailable to connected runners
+	// and wakes detached doorbell runners without per-runner polling.
+	KindCLIReleaseReady = "cli.release_ready"
+	// KindRunnerJobReady notifies peer replicas that an automation run is queued
+	// for Target (account slug), with Ref carrying "<run_id>|<action>", so each
+	// replica pushes RunnerJobReady ONLY to connected daemons authorized for Target.
+	KindRunnerJobReady = "runner.job_ready"
+	// KindCancelAutomationRun notifies peer replicas that an automation run was
+	// canceled for Target (account slug), with Ref carrying "<run_id>|<reason>",
+	// so each replica pushes CancelAutomationRun ONLY to authorized daemons.
+	KindCancelAutomationRun = "runner.cancel_automation"
 	// KindBusReconnected is emitted locally after a remote bus listener
 	// reconnects so subscribers can catch up from durable storage.
 	KindBusReconnected = "bus.reconnected"

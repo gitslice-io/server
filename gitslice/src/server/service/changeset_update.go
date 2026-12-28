@@ -52,6 +52,9 @@ func (s *ChangesetService) updateChangeset(ctx context.Context, req *corev1.Upda
 	if err != nil {
 		return nil, err
 	}
+	if err := enforceAPIKeyWritePathsForEditsAt(ctx, s.Repository, subjectID, baseCommitID, baseTreeID, req.FileEdits); err != nil {
+		return nil, err
+	}
 	validation, err := s.validator.validateFileEdits(ctx, slice, baseCommitID, baseTreeID, req.FileEdits, true)
 	if err != nil {
 		return nil, err
@@ -107,10 +110,7 @@ func (s *ChangesetService) updateChangeset(ctx context.Context, req *corev1.Upda
 	if err != nil {
 		return nil, grpcError(err)
 	}
-	s.linkMatchingIntents(ctx, slice.GetId(), cs.GetAuthor(), cs.GetId(), cs.GetTitle(), cs.GetDescription(), patchset.GetChangedPaths())
-	if subjectID != cs.GetAuthor() {
-		s.linkMatchingIntents(ctx, slice.GetId(), subjectID, cs.GetId(), cs.GetTitle(), cs.GetDescription(), patchset.GetChangedPaths())
-	}
+	s.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
 	createdPatchset := priorPatchsetID == "" || patchset.Id != priorPatchsetID
 	if createdPatchset {
 		s.carryForwardApprovals(ctx, cs, priorPS, patchset)
@@ -335,7 +335,9 @@ func (s *ChangesetService) recordBundledCheckRuns(ctx context.Context, cs *corev
 			checkName = strings.TrimPrefix(checkName, accountPrefix)
 		}
 		if s.isRequiredCheck(ctx, cs, slice, patchset, checkName) && (hasDaemon || s.isRequiredCheckOwnedByCIOrAutomation(ctx, cs, slice, patchset, checkName)) {
-			continue
+			if !s.canAcceptBundledContainerCheck(ctx, cs, slice, patchset, checkName, bundledRun) {
+				continue
+			}
 		}
 		accepted = append(accepted, bundledRun)
 		run, err := s.Checks.CreateCheckRun(ctx, storage.CheckRunInput{
@@ -388,7 +390,6 @@ func (s *ChangesetService) applyAuthoringConversation(ctx context.Context, patch
 	if conversationID == "" {
 		return nil
 	}
-	patchset.AuthoringConversationId = conversationID
 	if attr != nil {
 		attr.ConversationID = conversationID
 	}

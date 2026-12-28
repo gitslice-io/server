@@ -357,7 +357,6 @@ func (s *ChangesetStore) publishPending(ctx context.Context, filterRef string, l
 		s.b.putCommitOnRefWithFilesAndDirsLocked(targetRef, commitID, files, baseDirs, patchset.ChangedPaths, storage.CommitMessage(cs.Title, cs.Description))
 		cs.Status = "submitted"
 		cs.CommitId = commitID
-		s.b.clearSubmittedPathIntentsLocked(cs, patchset.ChangedPaths)
 		if acceptedAt, ok := s.b.pendingAcceptedAt[cs.Id]; ok {
 			storage.ObservePublishLatency(time.Since(acceptedAt))
 			delete(s.b.pendingAcceptedAt, cs.Id)
@@ -456,6 +455,7 @@ func (s *ChangesetStore) PublishGitImportBatch(ctx context.Context, in storage.G
 			}
 			s.b.imports[in.ImportID].LastGitCommitID = record.GitCommitID
 			s.b.imports[in.ImportID].FinalNativeCommitID = record.NativeCommitID
+			s.b.imports[in.ImportID].UpdatedAt = time.Now().UTC()
 		}
 		out = append(out, storage.GitImportPublishedCommit{
 			GitCommitID:    item.spec.GitCommitID,

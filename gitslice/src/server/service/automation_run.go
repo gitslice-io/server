@@ -18,6 +18,7 @@ import (
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/internal/automations"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -29,7 +30,7 @@ const (
 	maxTriggerModuleBytes = 1 << 20
 	maxTriggerStateBytes  = 64 << 10
 	maxTriggerLogLine     = 4 << 10
-	maxTriggerLogLines    = 200
+	maxTriggerLogLines    = 500
 	maxTriggerSummary     = 64 << 10
 	maxTriggerDiffBytes   = 4 << 20
 )
@@ -43,15 +44,107 @@ type AutomationRunService struct {
 	Changesets       storage.ChangesetStore
 	Blobs            storage.BlobStore
 	Slices           storage.SliceStore
+	Issues           storage.IssueStore
 	Repository       storage.RepositoryStore
 	Checks           storage.CheckStore
 	Automations      storage.AutomationStore
 	Tree             TreeFiles
 	Engine           *automations.Engine
 	ChangesetService *ChangesetService
+	CodeIntel        CodeIntelIngester
 
 	runnerPresenceMu   sync.Mutex
 	runnerPresenceSeen map[string]time.Time
+
+	archiveManifestMu sync.Mutex
+	archiveManifests  map[string]cachedArchiveManifest
+
+	latestCLIVersion func(context.Context) string
+	watch            *notification.WatchHub
+}
+
+const maxAutomationSliceFanout = 16
+
+func notifyAutomationRunSlices(ctx context.Context, slices storage.SliceStore, changesets storage.ChangesetStore, watch *notification.WatchHub, run storage.AutomationRun) {
+	if watch == nil || strings.TrimSpace(run.ID) == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	seen := make(map[string]struct{}, 4)
+	emit := func(account, slice string) {
+		acct := strings.ToLower(strings.TrimSpace(account))
+		sl := strings.ToLower(strings.TrimSpace(slice))
+		if acct == "" || sl == "" {
+			return
+		}
+		key := acct + "/" + sl
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		watch.NotifySlice(nctx, acct, sl, "automation.updated", run.ID)
+	}
+	if csID := strings.TrimSpace(run.ChangesetID); csID != "" && changesets != nil {
+		if cs, err := changesets.Get(nctx, csID); err == nil && cs != nil && cs.GetAuthoringSlice() != nil {
+			emit(cs.GetAuthoringSlice().GetAccount(), cs.GetAuthoringSlice().GetSlice())
+		}
+	}
+	if folder := strings.TrimSpace(run.Folder); folder != "" && slices != nil {
+		if covering, err := slices.CoveringIDsByPath(nctx, []string{folder}); err == nil {
+			for i, sliceID := range covering[folder] {
+				if i >= maxAutomationSliceFanout {
+					break
+				}
+				if sl, err := slices.Get(nctx, sliceID); err == nil && sl != nil && sl.GetRef() != nil {
+					emit(sl.GetRef().GetAccount(), sl.GetRef().GetSlice())
+				}
+			}
+		}
+	}
+	if run.TargetSliceHandle != "" {
+		if acct, sl, ok := strings.Cut(run.TargetSliceHandle, "/"); ok {
+			emit(acct, sl)
+		}
+	}
+	if len(run.Spec) > 0 {
+		var spec automations.RunSpec
+		if json.Unmarshal(run.Spec, &spec) == nil {
+			emitTargetSlice := func(raw string) {
+				raw = strings.TrimSpace(raw)
+				if raw == "" {
+					return
+				}
+				if acct, sl, ok := strings.Cut(raw, "/"); ok {
+					emit(acct, sl)
+					return
+				}
+				if slices != nil {
+					if sl, err := slices.Get(nctx, raw); err == nil && sl != nil && sl.GetRef() != nil {
+						emit(sl.GetRef().GetAccount(), sl.GetRef().GetSlice())
+						return
+					}
+				}
+				if acct := strings.TrimSpace(run.Account); acct != "" {
+					emit(acct, raw)
+				}
+			}
+			emitTargetSlice(spec.Automation.Slice)
+			if spec.Automation.Action.Agent != nil {
+				emitTargetSlice(spec.Automation.Action.Agent.Slice)
+			}
+		}
+	}
+}
+
+func (s *AutomationRunService) notifyRunSlice(ctx context.Context, run storage.AutomationRun) {
+	if s == nil || s.watch == nil {
+		return
+	}
+	notifyAutomationRunSlices(ctx, s.Slices, s.Changesets, s.watch, run)
 }
 
 func (s *AutomationRunService) ready() error {
@@ -107,8 +200,25 @@ func (s *AutomationRunService) StartRun(ctx context.Context, req *corev1.StartAu
 	if errors.Is(err, storage.ErrConflict) {
 		return nil, status.Errorf(codes.FailedPrecondition, "run %s is not queued", req.GetRunId())
 	}
+	if errors.Is(err, storage.ErrUnauthorized) {
+		if erroredRun, gerr := s.Automations.GetAutomationRun(ctx, strings.TrimSpace(req.GetRunId())); gerr == nil && erroredRun != nil {
+			s.notifyRunSlice(ctx, *erroredRun)
+			s.Engine.OnRunFinished(ctx, *erroredRun)
+		}
+		return nil, status.Error(codes.PermissionDenied, err.Error())
+	}
 	if err != nil {
 		return nil, grpcError(err)
+	}
+	s.notifyRunSlice(ctx, *run)
+	if berr := s.Engine.ValidateSliceBindingForClaim(ctx, *run); berr != nil {
+		reason := berr.Error()
+		if updated, uerr := s.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunRunning}, storage.AutomationRunUpdate{Status: storage.AutomationRunErrored, Error: reason}); uerr == nil {
+			s.notifyRunSlice(ctx, *updated)
+			s.Engine.CloseChecks(ctx, *updated, "errored", reason)
+			s.Engine.OnRunFinished(ctx, *updated)
+		}
+		return nil, status.Error(codes.PermissionDenied, reason)
 	}
 	var spec automations.RunSpec
 	if json.Unmarshal(run.Spec, &spec) == nil {
@@ -121,6 +231,7 @@ func (s *AutomationRunService) StartRun(ctx context.Context, req *corev1.StartAu
 		// The run cannot start: say why on the run, and stop.
 		reason := status.Convert(err).Message()
 		if updated, uerr := s.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunRunning}, storage.AutomationRunUpdate{Status: storage.AutomationRunErrored, Error: reason}); uerr == nil {
+			s.notifyRunSlice(ctx, *updated)
 			s.Engine.CloseChecks(ctx, *updated, "errored", reason)
 			s.Engine.OnRunFinished(ctx, *updated)
 		}
@@ -154,6 +265,16 @@ func (s *AutomationRunService) StartCallback(ctx context.Context, req *corev1.St
 	}
 	if err != nil {
 		return nil, grpcError(err)
+	}
+	s.notifyRunSlice(ctx, *run)
+	if berr := s.Engine.ValidateSliceBindingForClaim(ctx, *run); berr != nil {
+		reason := berr.Error()
+		if updated, uerr := s.Automations.UpdateAutomationRun(ctx, run.ID, []string{storage.AutomationRunRunning}, storage.AutomationRunUpdate{Status: storage.AutomationRunErrored, Error: reason}); uerr == nil {
+			s.notifyRunSlice(ctx, *updated)
+			s.Engine.CloseChecks(ctx, *updated, "errored", reason)
+			s.Engine.OnRunFinished(ctx, *updated)
+		}
+		return nil, status.Error(codes.PermissionDenied, reason)
 	}
 	resp, err := s.startResponse(ctx, run)
 	if err != nil {
@@ -321,7 +442,9 @@ func (s *AutomationRunService) FinishRun(ctx context.Context, req *corev1.Finish
 	}
 	run := call.run
 	from := []string{storage.AutomationRunRunning, storage.AutomationRunWaiting}
-	update := storage.AutomationRunUpdate{}
+	update := storage.AutomationRunUpdate{
+		Metrics: storage.NormalizeRunMetrics(req.GetMetrics()),
+	}
 	switch outcome := req.GetOutcome(); outcome {
 	case "failed", "errored":
 		// A script's error may quote a value it revealed; it is shown to
@@ -356,6 +479,7 @@ func (s *AutomationRunService) FinishRun(ctx context.Context, req *corev1.Finish
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyRunSlice(ctx, *updated)
 	if storage.AutomationRunFinal(updated.Status) {
 		if call.spec.Automation.Action.Kind == automations.ActionBash {
 			s.Engine.SettleBashChecks(call.ctx, *updated)
@@ -366,6 +490,7 @@ func (s *AutomationRunService) FinishRun(ctx context.Context, req *corev1.Finish
 			}
 			s.Engine.CloseChecks(call.ctx, *updated, "errored", truncate(reason, 500))
 		}
+		CleanupAutomationAgentRunWithWatch(ctx, s.Auth, s.Issues, s.Slices, s.watch, *updated)
 		s.Engine.OnRunFinished(ctx, *updated)
 	}
 	return automationRunProto(*updated), nil
@@ -453,6 +578,7 @@ func (s *AutomationRunService) SetRunDetailsUrl(ctx context.Context, req *corev1
 	if err := s.Automations.SetAutomationRunDetailsURL(ctx, call.run.ID, u.String()); err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyRunSlice(ctx, *call.run)
 	return &corev1.Empty{}, nil
 }
 
@@ -489,6 +615,20 @@ func (s *AutomationRunService) SetRunOutput(ctx context.Context, req *corev1.Set
 		if folderSecrets, err := s.Slices.SecretValuesAt(ctx, call.run.Folder); err == nil && len(folderSecrets) > 0 {
 			val = secretmask.New(secretValuesOf(folderSecrets)).Mask(val)
 		}
+	}
+	if key == "changeset_id" && strings.TrimSpace(val) != "" && strings.TrimSpace(existing["changeset_id"]) != "" {
+		primaryID, joinedIDs := mergeAutomationChangesetOutputs(existing, val)
+		if primaryID != "" && existing["changeset_id"] != primaryID {
+			if err := s.Automations.SetAutomationRunOutput(ctx, call.run.ID, "changeset_id", primaryID); err != nil {
+				return nil, grpcError(err)
+			}
+		}
+		if joinedIDs != "" && existing["changeset_ids"] != joinedIDs {
+			if err := s.Automations.SetAutomationRunOutput(ctx, call.run.ID, "changeset_ids", joinedIDs); err != nil {
+				return nil, grpcError(err)
+			}
+		}
+		return &corev1.Empty{}, nil
 	}
 	if err := s.Automations.SetAutomationRunOutput(ctx, call.run.ID, key, val); err != nil {
 		return nil, grpcError(err)

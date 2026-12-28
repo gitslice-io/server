@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
+	"strings"
 	"time"
 
 	"gitslice.io/gitslice/contracts/checks"
@@ -13,6 +15,7 @@ import (
 	"gitslice.io/gitslice/server/internal/activity"
 	"gitslice.io/gitslice/server/internal/clusterbus"
 	"gitslice.io/gitslice/server/internal/runnerhub"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 )
 
@@ -201,6 +204,9 @@ func (d *checkDispatcher) retryLostRun(ctx context.Context, run *corev1.CheckRun
 		slog.Warn("failed to queue another attempt of a lost check run", "run_id", run.GetId(), "error", err)
 		return
 	}
+	if d.Engine != nil && run.GetAutomationRunId() != "" {
+		d.Engine.ReopenForCheckRerun(ctx, run.GetAutomationRunId())
+	}
 	cls := FlakeClassification{
 		IsTransient: true,
 		Category:    FlakeCategoryRunnerLost,
@@ -340,12 +346,45 @@ func (d *checkDispatcher) rebuildRunChecksMessage(ctx context.Context, runs []*c
 			}
 		}
 	}
+	approvedSensitive := d.patchsetApprovedForSensitiveCIConfig(ctx, cs, slice, patchset)
+	var (
+		headCommitChecked bool
+		headCommitID      string
+		headCommitErr     error
+	)
+	loadHeadCommit := func() (string, error) {
+		if !headCommitChecked {
+			headCommitID, headCommitErr = targetRefHeadCommitID(ctx, d.Repository, cs)
+			headCommitChecked = true
+		}
+		return headCommitID, headCommitErr
+	}
+
 	specs := make([]*corev1.CheckRunSpec, 0, len(runs))
 	for _, run := range runs {
 		spec, ok := byName[run.CheckName]
 		if !ok {
 			_, _ = d.Checks.UpdateCheckRunStatus(ctx, run.Id, "errored", -1, fmt.Sprintf("check %q is no longer defined for this patchset", run.CheckName))
 			continue
+		}
+		if approvedSensitive {
+			spec = d.overlayApprovedPatchsetBuild(ctx, cs, slice, patchset, run, spec)
+		} else if spec.Build != nil && d.Auth != nil {
+			hc, herr := loadHeadCommit()
+			if herr != nil {
+				_, _ = d.Checks.UpdateCheckRunStatus(ctx, run.Id, "errored", -1, "could not verify whether patchset modifies container build files; refusing to build container image")
+				continue
+			}
+			modifiedPath, dfErr := patchsetModifiedBuildDockerfilePath(ctx, d.Repository, hc, patchset, slice.GetRef().GetAccount(), spec.Build)
+			if dfErr != nil {
+				_, _ = d.Checks.UpdateCheckRunStatus(ctx, run.Id, "errored", -1, "could not verify whether patchset modifies container build files; refusing to build container image")
+				continue
+			}
+			if modifiedPath != "" {
+				msg := fmt.Sprintf("patchset modifies %s; an account admin must run 'gs auto allow %s' or approve this patchset before building the container image", modifiedPath, cs.GetId())
+				_, _ = d.Checks.UpdateCheckRunStatus(ctx, run.Id, "errored", -1, msg)
+				continue
+			}
 		}
 		specs = append(specs, checkRunSpecFromPlan(run.Id, spec, secrets[spec.Name]))
 	}
@@ -361,6 +400,56 @@ func (d *checkDispatcher) rebuildRunChecksMessage(ctx context.Context, runs []*c
 		ServerAddr:   d.serverAddr,
 		Checks:       specs,
 	}}}, nil
+}
+
+func checkBuildDockerfilePath(account string, build *checks.ImageBuild) string {
+	if build == nil {
+		return ""
+	}
+	account = strings.Trim(strings.TrimSpace(account), "/")
+	if account == "" {
+		return ""
+	}
+	df := strings.TrimSpace(build.Dockerfile)
+	if df == "" {
+		df = "Dockerfile"
+	}
+	ctxDir := strings.TrimSpace(build.ContextDir)
+	if ctxDir == "" || ctxDir == "." || ctxDir == "/" {
+		return path.Clean(path.Join("/"+account, df))
+	}
+	return path.Clean(path.Join("/"+account, ctxDir, df))
+}
+
+func patchsetModifiedBuildDockerfilePath(
+	ctx context.Context,
+	repo storage.RepositoryStore,
+	headCommitID string,
+	patchset *corev1.Patchset,
+	account string,
+	build *checks.ImageBuild,
+) (string, error) {
+	if patchset == nil || build == nil {
+		return "", nil
+	}
+	allPaths, err := collectPatchsetPaths(ctx, repo, patchset.GetBaseCommitId(), headCommitID, patchset)
+	if err != nil {
+		return "", err
+	}
+	dfPath := checkBuildDockerfilePath(account, build)
+	for _, raw := range allPaths {
+		cleaned := path.Clean("/" + strings.TrimSpace(raw))
+		if cleaned == "/" {
+			continue
+		}
+		if dfPath != "" && (cleaned == dfPath || strings.HasPrefix(dfPath, cleaned+"/")) {
+			return cleaned, nil
+		}
+		if isSensitiveCIBuildPath(cleaned) {
+			return cleaned, nil
+		}
+	}
+	return "", nil
 }
 
 func (s *RunnerService) handleCheckRunUpdate(ctx context.Context, daemonID string, conn *runnerhub.DaemonConn, update *corev1.CheckRunUpdate) {
@@ -430,6 +519,16 @@ func (s *RunnerService) handleCheckRunUpdate(ctx context.Context, daemonID strin
 			s.checkLogs.Publish(update.RunId, log)
 		}
 		if inserted {
+			if run.GetAutomationRunId() != "" && s.watch != nil {
+				s.watch.NotifyRunLogWithSource(ctx, run.GetAutomationRunId(), notification.RunLogSignal{
+					SourceRunID:   update.RunId,
+					SourceKind:    "check",
+					SourceAttempt: run.GetAttempt(),
+					Offset:        update.ClientSeq,
+					Stream:        streamName,
+					Chunk:         update.LogChunk,
+				})
+			}
 			publishClusterSignal(ctx, s.bus, clusterbus.Signal{
 				Kind:   clusterbus.KindCheckLog,
 				Target: update.RunId,
@@ -445,8 +544,19 @@ func (s *RunnerService) handleCheckRunUpdate(ctx context.Context, daemonID strin
 			}
 			return
 		}
+		if update.GetMetrics() != nil {
+			if err := s.Checks.SetCheckRunMetrics(ctx, update.RunId, update.GetMetrics()); err == nil {
+				updated.Metrics = storage.NormalizeRunMetrics(update.GetMetrics())
+			}
+		}
 		if model.IsTerminalCheckRunStatus(updated.GetStatus()) {
 			terminalRun = updated
+			s.notifyRunnerUpdated(ctx, "", daemonID)
+		} else if run.Status != updated.GetStatus() && updated.GetStatus() == "running" {
+			s.notifyRunnerUpdated(ctx, "", daemonID)
+			if run.Status == "queued" && run.GetAutomationRunId() != "" && s.dispatcher != nil && s.dispatcher.Engine != nil {
+				s.dispatcher.Engine.StartCheckExecution(ctx, run.GetAutomationRunId())
+			}
 		}
 		if s.checkLogs != nil {
 			s.checkLogs.Publish(update.RunId, nil)
@@ -469,6 +579,7 @@ func (s *RunnerService) handleCheckRunUpdate(ctx context.Context, daemonID strin
 			return
 		}
 		terminalRun = updated
+		s.notifyRunnerUpdated(ctx, "", daemonID)
 		if s.checkLogs != nil {
 			s.checkLogs.Publish(update.RunId, nil)
 		}

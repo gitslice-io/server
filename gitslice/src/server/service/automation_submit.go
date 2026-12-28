@@ -6,8 +6,11 @@ import (
 
 	"gitslice.io/gitslice/contracts/gitslicecfg"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/internal/authz"
 	"gitslice.io/gitslice/server/internal/automations"
 	"gitslice.io/gitslice/server/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // submitExtraResult holds folder-level and automation-level check gates computed
@@ -15,6 +18,50 @@ import (
 type submitExtraResult struct {
 	CheckStatuses  map[string]string
 	RequiredChecks []string
+}
+
+// authorizeAndNormalizeOverrideChecks validates a list of check names passed to
+// SubmitChangeset / SubmitStack and verifies the caller is an account admin for
+// account. Non-admins are rejected with PermissionDenied.
+func authorizeAndNormalizeOverrideChecks(ctx context.Context, auth storage.RoleLookupStore, subjectID, account string, rawChecks []string) ([]string, error) {
+	if len(rawChecks) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(rawChecks))
+	out := make([]string, 0, len(rawChecks))
+	for _, raw := range rawChecks {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, status.Error(codes.InvalidArgument, "override check name must not be empty")
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	if err := authorizeAccount(ctx, auth, subjectID, account, authz.ActionAdmin); err != nil {
+		if status.Code(err) == codes.PermissionDenied {
+			return nil, status.Error(codes.PermissionDenied, "only an account admin can override required checks")
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// applyAdminCheckOverrides marks explicitly admin-overridden required checks as
+// passing in extra so SubmitChangeset / SubmitStack bypasses only those named
+// checks while continuing to enforce all other checks, approvals, and rules.
+func applyAdminCheckOverrides(extra *submitExtraResult, overrideChecks []string) {
+	if extra == nil || len(overrideChecks) == 0 {
+		return
+	}
+	if extra.CheckStatuses == nil {
+		extra.CheckStatuses = make(map[string]string, len(overrideChecks))
+	}
+	for _, name := range overrideChecks {
+		extra.CheckStatuses[name] = storage.CheckStatusPass
+	}
 }
 
 // submitExtras checks what submit needs beyond the slice's own rules, and
@@ -32,7 +79,7 @@ type submitExtraResult struct {
 //     the target ref's landed tree whose paths match the patchset is required to pass.
 //   - A required check that no automation would report for this patchset counts
 //     as passed.
-func (s *ChangesetService) submitExtras(ctx context.Context, cs *corev1.Changeset) (submitExtraResult, error) {
+func (s *ChangesetService) submitExtras(ctx context.Context, cs *corev1.Changeset, overrideChecks ...string) (submitExtraResult, error) {
 	if cs != nil && (cs.GetStatus() == "pending_publish" || cs.GetStatus() == "submitted") {
 		return submitExtraResult{}, nil
 	}
@@ -86,21 +133,25 @@ func (s *ChangesetService) submitExtras(ctx context.Context, cs *corev1.Changese
 	// patchset, clear any stale failed result from an earlier attempt so
 	// SubmitChangeset reports "has no result" and `gs submit` waits instead
 	// of aborting immediately.
+	var latestRuns map[string]*corev1.CheckRun
 	if s.Checks != nil && cs != nil && strings.TrimSpace(cs.GetCurrentPatchsetId()) != "" {
 		if runs, runErr := s.Checks.ListCheckRuns(ctx, cs.GetId(), cs.GetCurrentPatchsetId()); runErr == nil && len(runs) > 0 {
-			latest := map[string]*corev1.CheckRun{}
+			latestRuns = map[string]*corev1.CheckRun{}
 			for _, run := range runs {
+				if run == nil || run.GetIsPreview() {
+					continue
+				}
 				name := strings.TrimSpace(run.GetCheckName())
 				if name == "" {
 					continue
 				}
-				prev := latest[name]
+				prev := latestRuns[name]
 				if prev == nil || run.GetAttempt() > prev.GetAttempt() ||
 					(run.GetAttempt() == prev.GetAttempt() && run.GetCreatedAt() > prev.GetCreatedAt()) {
-					latest[name] = run
+					latestRuns[name] = run
 				}
 			}
-			for name, run := range latest {
+			for name, run := range latestRuns {
 				st := strings.ToLower(strings.TrimSpace(run.GetStatus()))
 				if st == "queued" || st == "running" {
 					if extra == nil {
@@ -112,6 +163,14 @@ func (s *ChangesetService) submitExtras(ctx context.Context, cs *corev1.Changese
 				}
 			}
 		}
+	}
+	overrideSet := make(map[string]bool, len(overrideChecks))
+	for _, name := range overrideChecks {
+		overrideSet[name] = true
+	}
+	extra, err = s.enforceLocalCIPolicyOnSubmit(ctx, cs, headCommitID, folderRequired, latestRuns, extra, overrideSet)
+	if err != nil {
+		return submitExtraResult{}, err
 	}
 	return submitExtraResult{
 		CheckStatuses:  extra,
@@ -149,7 +208,11 @@ func (s *ChangesetService) folderRequiredChecksForPaths(ctx context.Context, acc
 	for _, p := range allPaths {
 		changes = append(changes, automations.Change{Path: p, Kind: automations.ChangeModified})
 	}
-	return s.folderRequiredChecksForChanges(ctx, account, automations.DefaultRef, commitID, allPaths, changes)
+	ref := automations.DefaultRef
+	if resolved, err := resolveAccountTargetRef(ctx, s.Auth, account, ""); err == nil && resolved != "" {
+		ref = resolved
+	}
+	return s.folderRequiredChecksForChanges(ctx, account, ref, commitID, allPaths, changes)
 }
 
 func (s *ChangesetService) folderRequiredChecksForChanges(ctx context.Context, account, ref, commitID string, allPaths []string, changes []automations.Change) ([]string, error) {
@@ -212,6 +275,9 @@ func (s *ChangesetService) skippedAutomationChecks(ctx context.Context, cs *core
 			return nil, err
 		}
 		for _, run := range runs {
+			if run == nil || run.GetIsPreview() {
+				continue
+			}
 			ran[run.GetCheckName()] = true
 		}
 	}

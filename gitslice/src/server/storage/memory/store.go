@@ -22,9 +22,14 @@ type Stores struct {
 	Agents        *AgentStore
 	Checks        *CheckStore
 	Events        *EventStore
+	DomainEvents  *DomainEventStore
 	Automations   *AutomationStore
-	Feedback      *FeedbackStore
+	Issues        *IssueStore
+	Releases      *ReleaseStore
+	CodeIntel     *CodeIntelStore
 	Notifications *NotificationStore
+	Caches        *CacheStore
+	Projectors    *ProjectorStore
 	Blames        *BlameStore
 	GitMirrors    *GitMirrorStore
 	Coordinator   *LeaseStore
@@ -45,11 +50,19 @@ type backend struct {
 	sliceGroupMembers map[string]map[string]memSliceGroupMember
 	accountGroups     map[string]*memAccountGroup
 	accountGroupKeys  map[string]string
-	feedback          map[string]storage.Feedback
+	issues            map[string]*memIssueRecord
+	issueComments     map[string][]*corev1.IssueComment
+	issueLinks        []memIssueLink
+	releases          map[string]*memReleaseRecord
+	releaseAssets     map[string][]*storage.ReleaseAssetRecord
+	codeIntelIndexes  map[string]*storage.CodeIntelIndexRecord
 	notifications     map[string]storage.Notification
+	cacheSnapshots    map[string]*memCacheSnapshot
 	// blameSnapshots maps a commit id, then a path, to a blame snapshot.
 	blameSnapshots map[string]map[string]storage.BlameSnapshot
 	events         []*memEvent
+	domainEvents   []storage.DomainEvent
+	domainEventSeq int64
 	// orgAccounts records which account slugs are organizations.
 	orgAccounts map[string]bool
 	// orgCreators records who created each organization.
@@ -66,6 +79,7 @@ type backend struct {
 	apiKeyRecords map[string]*memoryAPIKey
 	// agentRegistrations maps an agent subject id to its registration.
 	agentRegistrations map[string]agentRegistration
+	enrolledAgentNames map[string]string
 	// agentInvites maps invite id -> invite record, and agentInviteByHash maps token hash -> invite id.
 	agentInvites      map[string]*memAgentInvite
 	agentInviteByHash map[string]string
@@ -95,17 +109,19 @@ type backend struct {
 	accountCIDaemons        map[string][]string
 	secrets                 map[string]*memorySecret
 
-	changesets         map[string]*corev1.Changeset
-	submitBlockedCodes map[string]storage.SubmitBlockCode
-	stacks             map[string]*corev1.ChangesetStack
-	previewFiles       map[string]map[string]storage.FileEntry
-	previewDirs        map[string]map[string]struct{}
-	pendingAcceptedAt  map[string]time.Time
-	pendingSequence    map[string]int64
-	nextPendingSeq     int64
-	approvals          map[string]map[string]struct{}
-	checkResults       map[string]map[string]string
-	pathIntents        map[string]storage.PathIntent
+	changesets            map[string]*corev1.Changeset
+	patchsetConversations map[string]storage.PatchsetConversationRecord
+	reviewThreads         map[string][]*corev1.ReviewThread
+	changesetReviews      map[string][]*corev1.ChangesetReview
+	submitBlockedCodes    map[string]storage.SubmitBlockCode
+	stacks                map[string]*corev1.ChangesetStack
+	previewFiles          map[string]map[string]storage.FileEntry
+	previewDirs           map[string]map[string]struct{}
+	pendingAcceptedAt     map[string]time.Time
+	pendingSequence       map[string]int64
+	nextPendingSeq        int64
+	approvals             map[string]map[string]struct{}
+	checkResults          map[string]map[string]string
 
 	imports         map[string]*storage.GitImportRecord
 	importsByKey    map[string]string
@@ -197,7 +213,6 @@ func New() *Stores {
 		sliceGroupMembers:       map[string]map[string]memSliceGroupMember{},
 		accountGroups:           map[string]*memAccountGroup{},
 		accountGroupKeys:        map[string]string{},
-		feedback:                map[string]storage.Feedback{},
 		notifications:           map[string]storage.Notification{},
 		blameSnapshots:          map[string]map[string]storage.BlameSnapshot{},
 		orgCreators:             map[string]string{},
@@ -208,6 +223,7 @@ func New() *Stores {
 		apiKeys:                 map[string]string{},
 		apiKeyRecords:           map[string]*memoryAPIKey{},
 		agentRegistrations:      map[string]agentRegistration{},
+		enrolledAgentNames:      map[string]string{},
 		agentInvites:            map[string]*memAgentInvite{},
 		agentInviteByHash:       map[string]string{},
 		externalIdentities:      map[string]externalIdentity{},
@@ -230,6 +246,7 @@ func New() *Stores {
 		accountCIDaemons:        map[string][]string{},
 		secrets:                 map[string]*memorySecret{},
 		changesets:              map[string]*corev1.Changeset{},
+		patchsetConversations:   map[string]storage.PatchsetConversationRecord{},
 		submitBlockedCodes:      map[string]storage.SubmitBlockCode{},
 		stacks:                  map[string]*corev1.ChangesetStack{},
 		previewFiles:            map[string]map[string]storage.FileEntry{},
@@ -238,7 +255,6 @@ func New() *Stores {
 		pendingSequence:         map[string]int64{},
 		approvals:               map[string]map[string]struct{}{},
 		checkResults:            map[string]map[string]string{},
-		pathIntents:             map[string]storage.PathIntent{},
 		imports:                 map[string]*storage.GitImportRecord{},
 		importsByKey:            map[string]string{},
 		importedCommits:         map[string][]storage.GitImportedCommitRecord{},
@@ -267,6 +283,9 @@ func New() *Stores {
 	b.commitFiles[root.Id] = map[string]storage.FileEntry{}
 	b.commitDirs[root.Id] = map[string]struct{}{}
 	b.refs[storage.DefaultTargetRef] = &corev1.Ref{Name: storage.DefaultTargetRef, CommitId: root.Id, UpdatedAt: root.CreatedAt}
+	eventStore := &EventStore{b: b}
+	autoStore := NewAutomationStore()
+	autoStore.events = eventStore
 	return &Stores{
 		Auth:          &AuthStore{b: b},
 		Blobs:         &BlobStore{b: b},
@@ -276,10 +295,15 @@ func New() *Stores {
 		Objects:       &ObjectStore{b: b},
 		Agents:        &AgentStore{b: b},
 		Checks:        &CheckStore{b: b},
-		Events:        &EventStore{b: b},
-		Automations:   NewAutomationStore(),
-		Feedback:      &FeedbackStore{b: b},
+		Events:        eventStore,
+		DomainEvents:  &DomainEventStore{b: b},
+		Automations:   autoStore,
+		Issues:        &IssueStore{b: b},
+		Releases:      &ReleaseStore{b: b},
+		CodeIntel:     &CodeIntelStore{b: b},
 		Notifications: &NotificationStore{b: b},
+		Caches:        &CacheStore{b: b},
+		Projectors:    NewProjectorStore(),
 		Blames:        &BlameStore{b: b},
 		GitMirrors:    &GitMirrorStore{b: b},
 		Coordinator:   &LeaseStore{b: b},
@@ -328,6 +352,12 @@ func (s *Stores) PutCommitWithFiles(commitID string, files []storage.FileEntry, 
 	s.backend.putCommitWithFilesLocked(commitID, files, changedPaths, "memory commit")
 }
 
+func (s *Stores) PutCommitOnRef(targetRef, commitID string, files []storage.FileEntry, changedPaths []string) {
+	s.backend.mu.Lock()
+	defer s.backend.mu.Unlock()
+	s.backend.putCommitOnRefWithFilesAndDirsLocked(targetRef, commitID, files, nil, changedPaths, "memory commit")
+}
+
 func (s *Stores) SetCommitCreatedAt(commitID string, createdAt time.Time) {
 	s.backend.mu.Lock()
 	defer s.backend.mu.Unlock()
@@ -340,6 +370,25 @@ func (s *Stores) PutObject(key string, data []byte) {
 	s.backend.mu.Lock()
 	defer s.backend.mu.Unlock()
 	s.backend.objects[key] = append([]byte(nil), data...)
+}
+
+// PutTree stores a standalone immutable tree in memory without attaching it to
+// any commit or ref, returning its deterministic tree ID.
+func (s *Stores) PutTree(files []storage.FileEntry) string {
+	s.backend.mu.Lock()
+	defer s.backend.mu.Unlock()
+	fileMap := map[string]storage.FileEntry{}
+	dirSet := map[string]struct{}{"/": {}}
+	for _, f := range files {
+		p := path.Clean("/" + strings.TrimSpace(f.Path))
+		f.Path = p
+		fileMap[p] = f
+		ensureMemoryParentDirs(dirSet, p)
+	}
+	treeID := memoryPreviewTreeID(fileMap, dirSet)
+	s.backend.previewFiles[treeID] = fileMap
+	s.backend.previewDirs[treeID] = dirSet
+	return treeID
 }
 
 func (b *backend) addAccountLocked(subjectID, accountSlug string) {

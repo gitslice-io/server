@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/storage"
 	"gitslice.io/gitslice/server/storage/memory"
 )
@@ -83,6 +84,96 @@ func TestRunnerFanOutDrainAndBackoff(t *testing.T) {
 	r.FanOut(ctx, storage.Event{Kind: storage.EventTagCreated, SliceID: slice.Id})
 	if m, _ := mem.GitMirrors.GetGitMirror(ctx, slice.Id); !m.Pending() {
 		t.Fatal("tag event did not mark mirror pending")
+	}
+}
+
+func TestRunnerFanOutPerAccountRefs(t *testing.T) {
+	mem := memory.New()
+	mem.AddAccount("user_alice", "acme")
+	mem.AddAccount("user_bob", "beta")
+	acmeSlice := mem.PutSlice(&corev1.SliceRef{Account: "acme", Slice: "payment"}, []string{"/acme/payment"}, "private")
+	betaSlice := mem.PutSlice(&corev1.SliceRef{Account: "beta", Slice: "app"}, []string{"/beta/app"}, "private")
+	ctx := context.Background()
+
+	// Migrate acme to its per-account ref while beta remains on refs/global/main.
+	acmeRef, _, err := mem.Repository.EnsureAccountRef(ctx, "acme")
+	if err != nil {
+		t.Fatalf("EnsureAccountRef(acme): %v", err)
+	}
+
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	mem.GitMirrors.Now = func() time.Time { return now }
+	r := &Runner{
+		Mirrors:             mem.GitMirrors,
+		Slices:              mem.Slices,
+		Auth:                mem.Auth,
+		AllowPrivateTargets: true,
+		Now:                 func() time.Time { return now },
+	}
+	r.SetPusher(func(_ context.Context, _, _ string, _ Target) (*PushResult, error) {
+		return &PushResult{Head: "abc123", NativeCommitID: "sha256:n1", Exported: 1}, nil
+	}, nil)
+
+	for _, s := range []*corev1.Slice{acmeSlice, betaSlice} {
+		if _, err := mem.GitMirrors.PutGitMirror(ctx, storage.GitMirror{
+			SliceID: s.Id, URL: "/tmp/" + s.Id + ".git", Branch: "main", CreatedBy: "user_alice",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Clear initial pending state.
+	r.Drain(ctx)
+
+	// Landing on acme's per-account ref marks acme's mirror pending, NOT beta's.
+	r.FanOut(ctx, storage.Event{
+		Kind:         storage.EventChangesetSubmitted,
+		TargetRef:    acmeRef,
+		ChangedPaths: []string{"/acme/payment/handler.go"},
+	})
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, acmeSlice.Id); !m.Pending() {
+		t.Fatalf("per-account ref landing did not mark %s mirror pending", acmeRef)
+	}
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, betaSlice.Id); m.Pending() {
+		t.Fatal("acme per-account ref landing marked unrelated beta mirror pending")
+	}
+	r.Drain(ctx)
+
+	// Empty ChangedPaths on acme's per-account ref only marks acme's mirrors.
+	r.FanOut(ctx, storage.Event{
+		Kind:      storage.EventChangesetSubmitted,
+		TargetRef: acmeRef,
+	})
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, acmeSlice.Id); !m.Pending() {
+		t.Fatal("empty-paths per-account ref landing did not mark acme mirror pending")
+	}
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, betaSlice.Id); m.Pending() {
+		t.Fatal("empty-paths acme landing marked unrelated beta mirror pending")
+	}
+	r.Drain(ctx)
+
+	// A stale refs/global/main event touching /acme/payment is ignored once acme
+	// is authoritative on refs/accounts/acme/main, while beta on global still fires.
+	r.FanOut(ctx, storage.Event{
+		Kind:         storage.EventChangesetSubmitted,
+		TargetRef:    storage.DefaultTargetRef,
+		ChangedPaths: []string{"/acme/payment/handler.go", "/beta/app/main.go"},
+	})
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, acmeSlice.Id); m.Pending() {
+		t.Fatal("stale refs/global/main event marked migrated acme mirror pending")
+	}
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, betaSlice.Id); !m.Pending() {
+		t.Fatal("refs/global/main event did not mark non-migrated beta mirror pending")
+	}
+	r.Drain(ctx)
+
+	// Unsupported target refs are still ignored.
+	r.FanOut(ctx, storage.Event{
+		Kind:         storage.EventChangesetSubmitted,
+		TargetRef:    "refs/heads/feature",
+		ChangedPaths: []string{"/acme/payment/handler.go"},
+	})
+	if m, _ := mem.GitMirrors.GetGitMirror(ctx, acmeSlice.Id); m.Pending() {
+		t.Fatal("unsupported ref marked mirror pending")
 	}
 }
 
@@ -824,5 +915,99 @@ func TestRunnerChangesetMirrorCoversNarrowAndUmbrellaSlices(t *testing.T) {
 	r.Drain(ctx)
 	if len(deletedSlices) != 1 || deletedSlices[0] != "acme/src" {
 		t.Fatalf("deletedSlices = %+v, want [acme/src]", deletedSlices)
+	}
+}
+
+func TestChangesetMirrorPrivateUmbrellaScopedKeyMirrorsCoveringPublicSlice(t *testing.T) {
+	mem := memory.New()
+	mem.AddAccount("user_alice", "acme")
+	sliceHome := mem.PutSlice(&corev1.SliceRef{Account: "acme", Slice: "home"}, []string{"/acme"}, "private")
+	slicePublic := mem.PutSlice(&corev1.SliceRef{Account: "acme", Slice: "src"}, []string{"/acme/src"}, "public")
+	ctx := context.Background()
+	if _, err := mem.Slices.CreateSecret(ctx, "acme", "MIRROR_TOK", "tok_123", []string{"/acme/src"}, "user_alice"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	mem.GitMirrors.Now = func() time.Time { return now }
+	mem.PutCommitWithFiles("sha256:base1", []storage.FileEntry{
+		{Path: "/acme/src/cli/main.go", ContentHash: "sha256:h1", Mode: 0o100644, Size: 5},
+	}, []string{"/acme/src/cli/main.go"})
+	if _, err := mem.GitMirrors.PutGitMirror(ctx, storage.GitMirror{
+		SliceID:          slicePublic.Id,
+		Account:          "acme",
+		Slice:            "src",
+		URL:              "https://127.0.0.1/acme/src.git",
+		Branch:           "main",
+		TokenSecret:      "MIRROR_TOK",
+		MirrorChangesets: true,
+		CreatedBy:        "user_alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = mem.GitMirrors.FinishGitMirror(ctx, slicePublic.Id, storage.GitMirrorPush{Seq: 1, OK: true, At: now})
+
+	cs, err := mem.Changesets.Create(ctx, "user_alice", &corev1.CreateChangesetRequest{
+		AuthoringSlice: &corev1.SliceRef{Account: "acme", Slice: "home"},
+		BaseCommitId:   "sha256:base1",
+		Title:          "Loop automation edit spanning home and public src",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := mem.Changesets.AddPatchset(ctx, cs.Id, "", &corev1.Patchset{
+		BaseCommitId: "sha256:base1",
+		Author:       "user_alice",
+		ChangedPaths: []string{"/acme/loops/report.md", "/acme/src/cli/main.go"},
+		FileEdits: []*corev1.FileEdit{
+			{Op: "upsert", Path: "/acme/loops/report.md", BlobId: "b1", ContentHash: "sha256:h1", Mode: 0o100644},
+			{Op: "upsert", Path: "/acme/src/cli/main.go", BlobId: "b2", ContentHash: "sha256:h2", Mode: 0o100644},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var pushedSlices []string
+	r := &Runner{
+		Mirrors:             mem.GitMirrors,
+		Slices:              mem.Slices,
+		Changesets:          mem.Changesets,
+		Events:              mem.Events,
+		Auth:                mem.Auth,
+		AllowPrivateTargets: true,
+		Now:                 func() time.Time { return now },
+	}
+	r.SetChangesetPusher(ChangesetPusherFuncs{
+		Push: func(_ context.Context, account, slice string, _ Target, spec ChangesetSpec) (*ChangesetPushResult, error) {
+			pushedSlices = append(pushedSlices, account+"/"+slice)
+			return &ChangesetPushResult{GitSHA: "deadbeef1234", Ref: spec.Ref, Subdir: "acme/src"}, nil
+		},
+	})
+
+	// Simulate an ephemeral agent API key scoped only to acme/home being present
+	// on ctx (e.g., if FanOut were called from a request context).
+	homeScopedCtx := authctx.WithPrincipal(ctx, authctx.Principal{
+		SubjectID:     "user_alice",
+		KeyID:         "key_agent_home_only",
+		HasSliceScope: true,
+		SliceIDs:      []string{sliceHome.Id},
+		MaxRole:       "writer",
+	})
+	r.FanOut(homeScopedCtx, storage.Event{
+		Kind:           storage.EventChangesetUpdated,
+		SliceID:        sliceHome.Id,
+		ChangesetID:    cs.Id,
+		PatchsetID:     ps.Id,
+		ActorSubjectID: "user_alice",
+		ChangedPaths:   []string{"/acme/loops/report.md", "/acme/src/cli/main.go"},
+	})
+	r.Drain(ctx)
+
+	if len(pushedSlices) != 1 || pushedSlices[0] != "acme/src" {
+		t.Fatalf("pushedSlices = %+v, want [acme/src]", pushedSlices)
+	}
+	evts, err := mem.Events.ClaimEvents(ctx, 10, time.Minute)
+	if err != nil || len(evts) != 1 || evts[0].Kind != storage.EventChangesetMirrored || evts[0].SliceID != slicePublic.Id {
+		t.Fatalf("events = %+v (err=%v), want 1 changeset.mirrored for public covering slice", evts, err)
 	}
 }

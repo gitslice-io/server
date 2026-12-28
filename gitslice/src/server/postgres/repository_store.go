@@ -5,18 +5,21 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gitslice.io/gitslice/core/treestore"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/internal/sqldb"
 	"gitslice.io/gitslice/server/storage"
+	"gitslice.io/gitslice/vfs"
 )
 
 type RepositoryStore struct {
 	db       *sql.DB
 	readPool *sql.DB
 	trees    *treestore.Store
+	vfs      *vfs.FS
 	leases   storage.LeaseCoordinator
 }
 
@@ -217,12 +220,12 @@ func (s *RepositoryStore) ListDirectoryAtTree(ctx context.Context, rootTreeID, p
 }
 
 func (s *RepositoryStore) ListTreeAtTree(ctx context.Context, rootTreeID, p string) ([]TreeEntry, error) {
-	if s.trees == nil {
+	if s.vfs == nil {
 		return nil, fmt.Errorf("tree store is not configured")
 	}
-	entries, err := s.trees.ListTree(ctx, rootTreeID, p)
+	entries, err := s.vfs.AtTree(rootTreeID).ListTree(ctx, p)
 	if err != nil {
-		return nil, err
+		return nil, mapVFSError(err, p)
 	}
 	out := make([]TreeEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -232,33 +235,28 @@ func (s *RepositoryStore) ListTreeAtTree(ctx context.Context, rootTreeID, p stri
 }
 
 func (s *RepositoryStore) WalkTreeAtTree(ctx context.Context, rootTreeID, prefix, afterPath string, visit func(TreeEntry) (bool, error)) error {
-	if s.trees == nil {
+	if s.vfs == nil {
 		return fmt.Errorf("tree store is not configured")
 	}
-	return s.trees.WalkTree(ctx, rootTreeID, prefix, afterPath, func(entry treestore.TreeEntry) (bool, error) {
+	err := s.vfs.AtTree(rootTreeID).WalkTree(ctx, prefix, afterPath, func(entry treestore.TreeEntry) (bool, error) {
 		return visit(treeEntryFromTree(entry))
 	})
+	return mapVFSError(err, prefix)
 }
 
 func (s *RepositoryStore) ReadSubtreeAtTree(ctx context.Context, rootTreeID, p string, opts storage.SubtreeOptions) (*storage.SubtreeResult, error) {
-	if s.trees == nil {
+	if s.vfs == nil {
 		return nil, fmt.Errorf("tree store is not configured")
 	}
-	res, err := s.trees.ReadSubtree(ctx, rootTreeID, p, treestore.SubtreeOptions{
+	res, err := s.vfs.AtTree(rootTreeID).ReadSubtree(ctx, p, vfs.SubtreeOptions{
 		MaxDepth:       opts.MaxDepth,
 		MaxNodes:       opts.MaxNodes,
 		MaxEntries:     opts.MaxEntries,
 		ExcludeTreeIDs: opts.ExcludeTreeIDs,
 		PathFilter:     opts.PathFilter,
 	})
-	if errors.Is(err, treestore.ErrNotFound) {
-		return nil, storage.ErrNotFound
-	}
-	if errors.Is(err, treestore.ErrNotDirectory) {
-		return nil, fmt.Errorf("%w: %s is not a directory", storage.ErrInvalid, p)
-	}
 	if err != nil {
-		return nil, err
+		return nil, mapVFSError(err, p)
 	}
 	out := &storage.SubtreeResult{
 		Nodes:     make([]storage.SubtreeNode, len(res.Nodes)),
@@ -280,22 +278,24 @@ func (s *RepositoryStore) ReadSubtreeAtTree(ctx context.Context, rootTreeID, p s
 }
 
 func (s *RepositoryStore) DiffTreeAtTree(ctx context.Context, oldRootTreeID, newRootTreeID, p string) ([]TreeEntry, []string, error) {
-	if s.trees == nil {
+	if s.vfs == nil {
 		return nil, nil, fmt.Errorf("tree store is not configured")
 	}
-	if oldRootTreeID == newRootTreeID {
+	oldRoot := s.vfs.AtTree(oldRootTreeID).RootTreeID()
+	newRoot := s.vfs.AtTree(newRootTreeID).RootTreeID()
+	if oldRoot == newRoot {
 		return nil, nil, nil
 	}
-	changed, removed, ok, err := s.trees.DiffTree(ctx, oldRootTreeID, newRootTreeID, p)
+	changed, removed, ok, err := s.vfs.Trees().DiffTree(ctx, oldRoot, newRoot, p)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, mapVFSError(err, p)
 	}
 	if !ok {
-		prev, err := s.ListTreeAtTree(ctx, oldRootTreeID, p)
+		prev, err := s.ListTreeAtTree(ctx, oldRoot, p)
 		if err != nil {
 			return nil, nil, err
 		}
-		next, err := s.ListTreeAtTree(ctx, newRootTreeID, p)
+		next, err := s.ListTreeAtTree(ctx, newRoot, p)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -364,4 +364,111 @@ func (s *RepositoryStore) FileChanges(ctx context.Context, refName string, commi
 		return rows.Err()
 	})
 	return out, err
+}
+
+// FileChangesForEntities reads commit_entity_changes rows restricted to the
+// given commits and history entities so blame walks avoid reading unrelated
+// file changes in large multi-file commits while still following renames.
+func (s *RepositoryStore) FileChangesForEntities(ctx context.Context, refName string, commitIDs []string, entities []storage.HistoryEntityRef) ([]storage.FileChange, error) {
+	if len(commitIDs) == 0 {
+		return nil, nil
+	}
+	if len(entities) == 0 {
+		return s.FileChanges(ctx, refName, commitIDs)
+	}
+	var out []storage.FileChange
+	err := sqldb.ChunkSlice(commitIDs, 500, func(chunk []string) error {
+		inSQL, inArgs := inClauseStrings(2, chunk)
+		args := append([]any{refName}, inArgs...)
+		entityClauses := make([]string, 0, len(entities))
+		for _, e := range entities {
+			p1 := len(args) + 1
+			p2 := len(args) + 2
+			if e.BeforeCommittedAt != nil {
+				p3 := len(args) + 3
+				entityClauses = append(entityClauses, fmt.Sprintf("(account_id = $%d and entity_id = $%d and committed_at < $%d)", p1, p2, p3))
+				args = append(args, e.AccountID, e.EntityID, e.BeforeCommittedAt.UTC())
+			} else {
+				entityClauses = append(entityClauses, fmt.Sprintf("(account_id = $%d and entity_id = $%d)", p1, p2))
+				args = append(args, e.AccountID, e.EntityID)
+			}
+		}
+		rows, err := s.readDB().QueryContext(ctx, `
+			select commit_id, path, coalesce(old_path, ''), change_kind, coalesce(content_hash, '')
+			from commit_entity_changes
+			where target_ref = $1
+			  and commit_id in (`+inSQL+`)
+			  and kind = 'file'
+			  and (`+strings.Join(entityClauses, " or ")+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var change storage.FileChange
+			if err := rows.Scan(&change.CommitID, &change.Path, &change.OldPath, &change.ChangeKind, &change.ContentHash); err != nil {
+				return err
+			}
+			out = append(out, change)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// EntityPathsForEntities returns every distinct path (including old_path across
+// moves) recorded for entities on refName so path-scoped blame snapshot queries
+// stay accurate across file renames.
+func (s *RepositoryStore) EntityPathsForEntities(ctx context.Context, refName string, entities []storage.HistoryEntityRef) ([]string, error) {
+	if len(entities) == 0 {
+		return nil, nil
+	}
+	args := []any{refName}
+	entityClauses := make([]string, 0, len(entities))
+	for _, e := range entities {
+		p1 := len(args) + 1
+		p2 := len(args) + 2
+		if e.BeforeCommittedAt != nil {
+			p3 := len(args) + 3
+			entityClauses = append(entityClauses, fmt.Sprintf("(account_id = $%d and entity_id = $%d and committed_at < $%d)", p1, p2, p3))
+			args = append(args, e.AccountID, e.EntityID, e.BeforeCommittedAt.UTC())
+		} else {
+			entityClauses = append(entityClauses, fmt.Sprintf("(account_id = $%d and entity_id = $%d)", p1, p2))
+			args = append(args, e.AccountID, e.EntityID)
+		}
+	}
+	rows, err := s.readDB().QueryContext(ctx, `
+		select distinct path, coalesce(old_path, '')
+		from commit_entity_changes
+		where target_ref = $1
+		  and kind = 'file'
+		  and (`+strings.Join(entityClauses, " or ")+`)
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for rows.Next() {
+		var p, oldP string
+		if err := rows.Scan(&p, &oldP); err != nil {
+			return nil, err
+		}
+		add(p)
+		add(oldP)
+	}
+	return out, rows.Err()
 }

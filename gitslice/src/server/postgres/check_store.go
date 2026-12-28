@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"gitslice.io/gitslice/contracts/model"
 	"gitslice.io/gitslice/core/objectid"
+	"gitslice.io/gitslice/core/objectstore"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/internal/sqldb"
 	"gitslice.io/gitslice/server/storage"
 )
 
@@ -18,6 +21,7 @@ import (
 type CheckStore struct {
 	db       *sql.DB
 	readPool *sql.DB
+	objects  objectstore.Store
 }
 
 func (s *CheckStore) readDB() *sql.DB {
@@ -58,9 +62,9 @@ func (s *CheckStore) CreateCheckRun(ctx context.Context, in storage.CheckRunInpu
 		}, `
 			select attempt
 			from check_runs
-			where patchset_id = $1 and check_name = $2 and superseded_by_run_id is null
+			where patchset_id = $1 and check_name = $2 and is_preview = $3 and superseded_by_run_id is null
 			for update
-		`, patchsetID, checkName)
+		`, patchsetID, checkName, in.IsPreview)
 		if err != nil {
 			return "", err
 		}
@@ -88,9 +92,9 @@ func (s *CheckStore) CreateCheckRun(ctx context.Context, in storage.CheckRunInpu
 			durationExpr = "0"
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			insert into check_runs(id, changeset_id, patchset_id, check_name, daemon_id, provenance, attempt, status, started_at, finished_at, duration_ms, automation_run_id)
-			values ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, %s, %s, %s, nullif($9, ''))
-		`, startedExpr, finishedExpr, durationExpr), runID, changesetID, patchsetID, checkName, daemonID, provenance, attempt, status, strings.TrimSpace(in.AutomationRunID)); err != nil {
+			insert into check_runs(id, changeset_id, patchset_id, check_name, daemon_id, provenance, attempt, status, started_at, finished_at, duration_ms, automation_run_id, is_preview)
+			values ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, %s, %s, %s, nullif($9, ''), $10)
+		`, startedExpr, finishedExpr, durationExpr), runID, changesetID, patchsetID, checkName, daemonID, provenance, attempt, status, strings.TrimSpace(in.AutomationRunID), in.IsPreview); err != nil {
 			return "", err
 		}
 		if attempt > 1 {
@@ -100,8 +104,8 @@ func (s *CheckStore) CreateCheckRun(ctx context.Context, in storage.CheckRunInpu
 				    claimed_by = null,
 				    lease_expires_at = null,
 				    updated_at = now()
-				where patchset_id = $2 and check_name = $3 and superseded_by_run_id is null and id <> $1
-			`, runID, patchsetID, checkName); err != nil {
+				where patchset_id = $2 and check_name = $3 and is_preview = $4 and superseded_by_run_id is null and id <> $1
+			`, runID, patchsetID, checkName, in.IsPreview); err != nil {
 				return "", err
 			}
 		}
@@ -113,14 +117,15 @@ func (s *CheckStore) CreateCheckRun(ctx context.Context, in storage.CheckRunInpu
 	return s.GetCheckRun(ctx, runID)
 }
 
-const checkRunSelectColumns = `id, changeset_id, patchset_id, check_name, coalesce(daemon_id, ''), coalesce((select coalesce(nullif(d.label, ''), d.name) from agent_daemons d where d.id = check_runs.daemon_id), ''), provenance,
-		       attempt, status, exit_code, coalesce(summary, ''), started_at, finished_at, duration_ms, created_at, coalesce(automation_run_id, ''), coalesce(details_url, ''), annotations`
+const checkRunSelectColumns = `check_runs.id, check_runs.changeset_id, check_runs.patchset_id, check_runs.check_name, coalesce(check_runs.daemon_id, ''), coalesce(nullif(d.label, ''), d.name, ''), check_runs.provenance,
+		       check_runs.attempt, check_runs.status, check_runs.exit_code, coalesce(check_runs.summary, ''), check_runs.started_at, check_runs.finished_at, check_runs.duration_ms, check_runs.created_at, coalesce(check_runs.automation_run_id, ''), coalesce(check_runs.details_url, ''), check_runs.annotations, check_runs.metrics, check_runs.is_preview`
+
+const checkRunFrom = ` from check_runs left join agent_daemons d on d.id = check_runs.daemon_id `
 
 func (s *CheckStore) GetCheckRun(ctx context.Context, runID string) (*corev1.CheckRun, error) {
 	row := s.db.QueryRowContext(ctx, `
-		select `+checkRunSelectColumns+`
-		from check_runs
-		where id = $1
+		select `+checkRunSelectColumns+checkRunFrom+`
+		where check_runs.id = $1
 	`, strings.TrimSpace(runID))
 	return scanCheckRun(row)
 }
@@ -134,13 +139,58 @@ func (s *CheckStore) ListCheckRuns(ctx context.Context, changesetID, patchsetID 
 	return querySlice(ctx, s.db, func(rows *sql.Rows) (*corev1.CheckRun, error) {
 		return scanCheckRun(rows)
 	}, `
-		select `+checkRunSelectColumns+`
-		from check_runs
-		where superseded_by_run_id is null
-		  and ($1 = '' or changeset_id = $1)
-		  and ($2 = '' or patchset_id = $2)
-		order by patchset_id asc, check_name asc, attempt asc
+		select `+checkRunSelectColumns+checkRunFrom+`
+		where check_runs.superseded_by_run_id is null
+		  and ($1 = '' or check_runs.changeset_id = $1)
+		  and ($2 = '' or check_runs.patchset_id = $2)
+		order by check_runs.patchset_id asc, check_runs.check_name asc, check_runs.attempt asc
 	`, changesetID, patchsetID)
+}
+
+func (s *CheckStore) ListCheckRunStatusesByPatchsets(ctx context.Context, patchsetIDs []string) (map[string][]storage.CheckRunStatusRow, error) {
+	cleaned := make([]string, 0, len(patchsetIDs))
+	seen := make(map[string]struct{}, len(patchsetIDs))
+	for _, raw := range patchsetIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cleaned = append(cleaned, id)
+	}
+	out := make(map[string][]storage.CheckRunStatusRow, len(cleaned))
+	if len(cleaned) == 0 {
+		return out, nil
+	}
+	if err := sqldb.ChunkSlice(cleaned, 1000, func(chunk []string) error {
+		inSQL, args := inClauseStrings(1, chunk)
+		rows, err := s.readDB().QueryContext(ctx, `
+			select patchset_id, check_name, status, provenance
+			from check_runs
+			where superseded_by_run_id is null
+			  and is_preview = false
+			  and patchset_id in (`+inSQL+`)
+			order by patchset_id asc, check_name asc, attempt asc
+		`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row storage.CheckRunStatusRow
+			if err := rows.Scan(&row.PatchsetID, &row.CheckName, &row.Status, &row.Provenance); err != nil {
+				return err
+			}
+			out[row.PatchsetID] = append(out[row.PatchsetID], row)
+		}
+		return rows.Err()
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *CheckStore) ListRunsByDaemonStatus(ctx context.Context, daemonID, status string) ([]*corev1.CheckRun, error) {
@@ -155,12 +205,11 @@ func (s *CheckStore) ListRunsByDaemonStatus(ctx context.Context, daemonID, statu
 	return querySlice(ctx, s.db, func(rows *sql.Rows) (*corev1.CheckRun, error) {
 		return scanCheckRun(rows)
 	}, `
-		select `+checkRunSelectColumns+`
-		from check_runs
-		where superseded_by_run_id is null
-		  and daemon_id = $1
-		  and status = $2
-		order by created_at asc, id asc
+		select `+checkRunSelectColumns+checkRunFrom+`
+		where check_runs.superseded_by_run_id is null
+		  and check_runs.daemon_id = $1
+		  and check_runs.status = $2
+		order by check_runs.created_at asc, check_runs.id asc
 	`, daemonID, normalizedStatus)
 }
 
@@ -343,9 +392,8 @@ func (s *CheckStore) CancelOpenCheckRunsBeforePatchset(ctx context.Context, chan
 		return querySlice(ctx, tx, func(rows *sql.Rows) (*corev1.CheckRun, error) {
 			return scanCheckRun(rows)
 		}, `
-			select `+checkRunSelectColumns+`
-			from check_runs
-			where id in (`+inSQL+`)
+			select `+checkRunSelectColumns+checkRunFrom+`
+			where check_runs.id in (`+inSQL+`)
 		`, inArgs...)
 	})
 }
@@ -371,10 +419,13 @@ func (s *CheckStore) UpdateCheckRunStatus(ctx context.Context, runID, status str
 			DurationMs      sql.NullInt64
 			ExitCode        sql.NullInt32
 			Summary         string
+			IsPreview       bool
+			AutomationRunID string
 		}
 		err := tx.QueryRowContext(ctx, `
 			select changeset_id, patchset_id, check_name, status, superseded_by_run_id,
-			       started_at, finished_at, duration_ms, exit_code, coalesce(summary, '')
+			       started_at, finished_at, duration_ms, exit_code, coalesce(summary, ''),
+			       is_preview, coalesce(automation_run_id, '')
 			from check_runs
 			where id = $1
 			for update
@@ -389,6 +440,8 @@ func (s *CheckStore) UpdateCheckRunStatus(ctx context.Context, runID, status str
 			&run.DurationMs,
 			&run.ExitCode,
 			&run.Summary,
+			&run.IsPreview,
+			&run.AutomationRunID,
 		)
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.ErrNotFound
@@ -440,6 +493,16 @@ func (s *CheckStore) UpdateCheckRunStatus(ctx context.Context, runID, status str
 			return err
 		}
 		if resultStatus, ok := model.TerminalCheckResultStatus(status); ok {
+			isPreview := run.IsPreview
+			if !isPreview && run.AutomationRunID != "" {
+				var autoPreview bool
+				if perr := tx.QueryRowContext(ctx, `select is_preview from automation_runs where id = $1`, run.AutomationRunID).Scan(&autoPreview); perr == nil && autoPreview {
+					isPreview = true
+				}
+			}
+			if isPreview {
+				return nil
+			}
 			reportedBy, err := checkRunReporterSubject(ctx, tx, runID)
 			if err != nil {
 				return err
@@ -462,6 +525,12 @@ func (s *CheckStore) UpdateCheckRunStatus(ctx context.Context, runID, status str
 	}); err != nil {
 		return nil, err
 	}
+	if s.objects != nil && model.IsTerminalCheckRunStatus(status) {
+		if _, _, _, _, cerr := s.compactCheckRunLogs(ctx, runID); cerr != nil {
+			slog.Warn("inline check log compaction failed; will retry in background",
+				"run_id", runID, "error", cerr)
+		}
+	}
 	return s.GetCheckRun(ctx, runID)
 }
 
@@ -476,6 +545,9 @@ func (s *CheckStore) AppendCheckRunLog(ctx context.Context, runID string, seq in
 	}
 	if stream != "stdout" && stream != "stderr" {
 		return false, fmt.Errorf("%w: stream must be stdout or stderr", storage.ErrInvalid)
+	}
+	if handled, inserted, err := s.tryStoreTerminalCheckLogDirectly(ctx, runID, seq, stream, chunk); handled || err != nil {
+		return inserted, err
 	}
 	id, err := objectid.RandomID("log")
 	if err != nil {
@@ -505,6 +577,10 @@ func (s *CheckStore) AppendCheckRunLog(ctx context.Context, runID string, seq in
 }
 
 func (s *CheckStore) ListCheckRunLogs(ctx context.Context, runID string, afterSeq int64) ([]*corev1.CheckRunLog, error) {
+	runID = strings.TrimSpace(runID)
+	if logs, handled, err := s.listArchivedAndSQLCheckRunLogs(ctx, runID, afterSeq); handled || err != nil {
+		return logs, err
+	}
 	return querySlice(ctx, s.db, func(rows *sql.Rows) (*corev1.CheckRunLog, error) {
 		return scanCheckRunLog(rows)
 	}, `
@@ -512,7 +588,7 @@ func (s *CheckStore) ListCheckRunLogs(ctx context.Context, runID string, afterSe
 		from check_run_logs
 		where run_id = $1 and seq > $2
 		order by seq asc
-	`, strings.TrimSpace(runID), afterSeq)
+	`, runID, afterSeq)
 }
 
 func requirePatchsetForChangeset(ctx context.Context, q dbtx, changesetID, patchsetID string) error {
@@ -577,8 +653,8 @@ func scanCheckRun(row scanner) (*corev1.CheckRun, error) {
 		durationMS            sql.NullInt64
 		createdAt             time.Time
 	)
-	var annotations []byte
-	if err := row.Scan(&run.Id, &run.ChangesetId, &run.PatchsetId, &run.CheckName, &run.DaemonId, &run.DaemonName, &run.Provenance, &run.Attempt, &run.Status, &exitCode, &run.Summary, &startedAt, &finishedAt, &durationMS, &createdAt, &run.AutomationRunId, &run.DetailsUrl, &annotations); err != nil {
+	var annotations, metricsRaw []byte
+	if err := row.Scan(&run.Id, &run.ChangesetId, &run.PatchsetId, &run.CheckName, &run.DaemonId, &run.DaemonName, &run.Provenance, &run.Attempt, &run.Status, &exitCode, &run.Summary, &startedAt, &finishedAt, &durationMS, &createdAt, &run.AutomationRunId, &run.DetailsUrl, &annotations, &metricsRaw, &run.IsPreview); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, storage.ErrNotFound
 		}
@@ -604,7 +680,34 @@ func scanCheckRun(row scanner) (*corev1.CheckRun, error) {
 		run.Provenance = "automation"
 	}
 	run.Annotations = storage.CheckAnnotationsProto(annotations)
+	run.Metrics = storage.UnmarshalRunMetrics(metricsRaw)
 	return &run, nil
+}
+
+func (s *CheckStore) SetCheckRunMetrics(ctx context.Context, runID string, metrics *corev1.RunMetrics) error {
+	raw, err := storage.MarshalRunMetrics(metrics)
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return fmt.Errorf("%w: run_id is required", storage.ErrInvalid)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		update check_runs
+		set metrics = $2, updated_at = now()
+		where id = $1
+	`, id, raw)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
 }
 
 func (s *CheckStore) SetCheckRunDetails(ctx context.Context, runID string, details storage.CheckRunDetails) (*corev1.CheckRun, error) {

@@ -76,7 +76,7 @@ func (b *Backend) buildFileEdits(ctx context.Context, s Slice, opts editBuildOpt
 			}
 		}
 		if opts.rootTreeID == "" && resolvedCommit == "" {
-			headCommit, err := b.head(ctx)
+			headCommit, err := b.head(ctx, s.Ref)
 			if err != nil {
 				return nil, false, err
 			}
@@ -235,8 +235,8 @@ func (b *Backend) buildFileEdits(ctx context.Context, s Slice, opts editBuildOpt
 		if data, ok := dataByHash[hash]; ok {
 			if _, added := neededByHash[hash]; !added {
 				neededByHash[hash] = data
-				if opts.upload && b.deps.Cache != nil {
-					_, _ = b.deps.Cache.PutBytes(data)
+				if opts.upload && b.deps.WriteCached != nil {
+					_ = b.deps.WriteCached(data)
 				}
 			}
 		}

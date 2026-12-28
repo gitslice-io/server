@@ -2,66 +2,36 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/internal/authz"
+	"gitslice.io/gitslice/server/service/internal/svckit"
 	"gitslice.io/gitslice/server/storage"
 )
 
 func authorize(ctx context.Context, auth storage.RoleLookupStore, subjectID string, slice *corev1.Slice, action authz.Action) error {
-	if err := authz.New(auth).Authorize(ctx, subjectID, slice, action); err != nil {
-		return grpcError(err)
-	}
-	return nil
+	return svckit.Authorize(ctx, auth, subjectID, slice, action)
 }
 
 func authorizeAllowArchived(ctx context.Context, auth storage.RoleLookupStore, subjectID string, slice *corev1.Slice, action authz.Action) error {
-	if err := authz.New(auth).AuthorizeAllowArchived(ctx, subjectID, slice, action); err != nil {
-		return grpcError(err)
-	}
-	return nil
+	return svckit.AuthorizeAllowArchived(ctx, auth, subjectID, slice, action)
 }
 
 func authorizeAccount(ctx context.Context, auth storage.RoleLookupStore, subjectID, account string, action authz.Action) error {
-	if err := authz.New(auth).AuthorizeAccount(ctx, subjectID, account, action); err != nil {
-		return grpcError(err)
-	}
-	return nil
+	return svckit.AuthorizeAccount(ctx, auth, subjectID, account, action)
 }
 
 func canAuthorizeAccount(ctx context.Context, auth storage.RoleLookupStore, subjectID, account string, action authz.Action) (bool, error) {
-	err := authz.New(auth).AuthorizeAccount(ctx, subjectID, account, action)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, storage.ErrUnauthorized) || errors.Is(err, storage.ErrNotFound) {
-		return false, nil
-	}
-	return false, grpcError(err)
+	return svckit.CanAuthorizeAccount(ctx, auth, subjectID, account, action)
 }
 
 func resolveAuthorizedSlice(ctx context.Context, auth storage.RoleLookupStore, slices storage.SliceStore, subjectID string, ref *corev1.SliceRef, action authz.Action) (*corev1.Slice, error) {
-	slice, err := slices.Resolve(ctx, ref)
-	if err != nil {
-		return nil, grpcError(err)
-	}
-	if err := authorize(ctx, auth, subjectID, slice, action); err != nil {
-		return nil, err
-	}
-	return slice, nil
+	return svckit.ResolveAuthorizedSlice(ctx, auth, slices, subjectID, ref, action)
 }
 
 func resolveAuthorizedSliceAllowArchived(ctx context.Context, auth storage.RoleLookupStore, slices storage.SliceStore, subjectID string, ref *corev1.SliceRef, action authz.Action) (*corev1.Slice, error) {
-	slice, err := slices.Resolve(ctx, ref)
-	if err != nil {
-		return nil, grpcError(err)
-	}
-	if err := authorizeAllowArchived(ctx, auth, subjectID, slice, action); err != nil {
-		return nil, err
-	}
-	return slice, nil
+	return svckit.ResolveAuthorizedSliceAllowArchived(ctx, auth, slices, subjectID, ref, action)
 }
 
 // authorizeSliceOwner lets the owners and admins of the slice's account change
@@ -81,20 +51,9 @@ func authorizeSliceOwner(ctx context.Context, auth storage.RoleLookupStore, subj
 }
 
 func authorizeSliceOwnerAllowArchived(ctx context.Context, auth storage.RoleLookupStore, subjectID string, slice *corev1.Slice) error {
-	if err := authz.New(auth).AuthorizeAccount(ctx, subjectID, slice.GetRef().GetAccount(), authz.ActionAdmin); err != nil {
-		return authorizeSliceOwnerError(ctx, auth, subjectID, slice, err)
-	}
-	return nil
+	return svckit.AuthorizeSliceOwnerAllowArchived(ctx, auth, subjectID, slice)
 }
 
 func authorizeSliceOwnerError(ctx context.Context, auth storage.RoleLookupStore, subjectID string, slice *corev1.Slice, err error) error {
-	if errors.Is(err, storage.ErrUnauthorized) {
-		// Only disclose the account-level requirement if the caller already has
-		// slice-level access (e.g. a slice admin trying to edit slice settings).
-		if authz.New(auth).AuthorizeAllowArchived(ctx, subjectID, slice, authz.ActionRead) == nil {
-			account := slice.GetRef().GetAccount()
-			return grpcError(fmt.Errorf("%w: requires account admin or owner role on %q (slice-level admin is not sufficient)", storage.ErrUnauthorized, account))
-		}
-	}
-	return grpcError(err)
+	return svckit.AuthorizeSliceOwnerError(ctx, auth, subjectID, slice, err)
 }

@@ -13,6 +13,7 @@ func TestGetFolderPolicyAggregatesOwnersChecksTriggersSecretsAndRunners(t *testi
 	mem, h := newMemoryHandlers()
 	alice := asUser(t, h, "owner_alice", "alice")
 	bobby := asUser(t, h, "user_bobby", "bobby")
+	carol := asUser(t, h, "user_carol", "carol")
 	outsider := asUser(t, h, "user_outsider", "outsider")
 
 	if _, err := h.Auth.CreateOrganization(alice, &corev1.CreateOrganizationRequest{Slug: "polorg"}); err != nil {
@@ -24,19 +25,18 @@ func TestGetFolderPolicyAggregatesOwnersChecksTriggersSecretsAndRunners(t *testi
 	if _, err := h.Auth.RespondToInvitation(bobby, &corev1.RespondToInvitationRequest{Account: "polorg", Accept: true}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := h.Auth.InviteAccountMember(alice, &corev1.InviteAccountMemberRequest{Account: "polorg", Username: "carol", Role: "contributor"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Auth.RespondToInvitation(carol, &corev1.RespondToInvitationRequest{Account: "polorg", Accept: true}); err != nil {
+		t.Fatal(err)
+	}
 
 	homeRef := &corev1.SliceRef{Account: "polorg", Slice: "home"}
 
-	// Seed nested configs first, then root automations.yaml (whose required: true
+	// Seed nested config first, then root config.yaml (whose required: true
 	// check would otherwise gate subsequent commits in the same account).
-	commitSliceFile(t, alice, h, mem, homeRef, "/polorg/.gitslice/owners.yaml", `version: 1
-owners:
-  - paths: ["**"]
-    owners: ["alice"]
-    require: 1
-    require_human: 1
-`)
-	commitSliceFile(t, alice, h, mem, homeRef, "/polorg/web/.gitslice/automations.yaml", `version: 1
+	commitSliceFile(t, alice, h, mem, homeRef, "/polorg/web/.gitslice/config.yaml", `version: 1
 automations:
   build:
     on: [changeset.created, changeset.updated]
@@ -51,7 +51,12 @@ automations:
       http:
         url: https://hooks.example.com/deploy
 `)
-	commitSliceFile(t, alice, h, mem, homeRef, "/polorg/.gitslice/automations.yaml", `version: 1
+	commitSliceFile(t, alice, h, mem, homeRef, "/polorg/.gitslice/config.yaml", `version: 1
+owners:
+  - paths: ["**"]
+    owners: ["alice"]
+    require: 1
+    require_human: 1
 automations:
   lint:
     on: [changeset.created, changeset.updated]
@@ -60,6 +65,13 @@ automations:
       bash:
         image: golang:1.25
         run: go vet ./...
+  nightly-loop:
+    on: [schedule, manual]
+    schedule:
+      cron: "0 3 * * *"
+    action:
+      http:
+        url: https://hooks.example.com/nightly
 `)
 
 	// Create one account-root secret and one folder-scoped override + folder-only secret.
@@ -110,23 +122,44 @@ automations:
 	if err != nil {
 		t.Fatalf("GetFolderPolicy(alice): %v", err)
 	}
-	if got.Folder != "/polorg/web/src" || got.Account != "polorg" || got.CommitId == "" {
+	if got.Folder != "/polorg/web/src" || got.Account != "polorg" || got.CommitId == "" || got.Ref == "" {
 		t.Fatalf("header = %+v", got)
 	}
-	if got.OwnerConfigPath != "/polorg/.gitslice/owners.yaml" || got.OwnerSourceFolder != "/polorg" {
+	if got.OwnerConfigPath != "/polorg/.gitslice/config.yaml" || got.OwnerSourceFolder != "/polorg" {
 		t.Fatalf("owners source = %q / %q", got.OwnerConfigPath, got.OwnerSourceFolder)
 	}
 	if len(got.OwnerRules) != 1 || got.OwnerRules[0].Require != 1 || got.OwnerRules[0].RequireHuman != 1 {
 		t.Fatalf("owner rules = %+v", got.OwnerRules)
 	}
-	if len(got.Checks) != 2 || got.Checks[0].Id != "lint" || !got.Checks[0].Required || got.Checks[1].Id != "web/build" || got.Checks[1].Required {
+	if len(got.Checks) != 2 || got.Checks[0].Id != "lint" || !got.Checks[0].Required || got.Checks[0].InheritedFrom != "/polorg" ||
+		got.Checks[1].Id != "web/build" || got.Checks[1].Required || got.Checks[1].InheritedFrom != "/polorg/web" {
 		t.Fatalf("checks = %+v", got.Checks)
 	}
-	if len(got.Automations) != 3 {
-		t.Fatalf("automations = %+v, want 3 (lint, web/build, web/deploy)", got.Automations)
+	// Child folder policy separates governing inherited checks (with inherited_from)
+	// from unrelated parent schedule/manual/push workflows (nightly-loop, web/deploy).
+	if len(got.Automations) != 2 || got.Automations[0].Id != "lint" || got.Automations[0].InheritedFrom != "/polorg" ||
+		got.Automations[1].Id != "web/build" || got.Automations[1].InheritedFrom != "/polorg/web" {
+		t.Fatalf("automations at /polorg/web/src = %+v, want only governing checks [lint, web/build]", got.Automations)
 	}
-	if !got.CanManageSecrets {
-		t.Fatal("expected CanManageSecrets=true for admin")
+	// Inspecting /polorg/web directly includes its own defined workflow (web/deploy)
+	// plus governing checks, still without leaking root nightly-loop.
+	gotWeb, err := h.Automation.GetFolderPolicy(alice, &corev1.GetFolderPolicyRequest{Path: "/polorg/web"})
+	if err != nil {
+		t.Fatalf("GetFolderPolicy(/polorg/web): %v", err)
+	}
+	if len(gotWeb.Automations) != 3 {
+		t.Fatalf("automations at /polorg/web = %+v, want 3 (lint inherited, web/build local, web/deploy local)", gotWeb.Automations)
+	}
+	for _, a := range gotWeb.Automations {
+		if a.Id == "nightly-loop" {
+			t.Fatalf("root schedule workflow leaked into /polorg/web policy: %+v", a)
+		}
+		if a.Id == "web/deploy" && a.InheritedFrom != "" {
+			t.Fatalf("local workflow web/deploy should have empty InheritedFrom, got %q", a.InheritedFrom)
+		}
+	}
+	if !got.CanViewSecrets || !got.CanManageSecrets {
+		t.Fatalf("expected CanViewSecrets=true and CanManageSecrets=true for admin, got view=%v manage=%v", got.CanViewSecrets, got.CanManageSecrets)
 	}
 	if len(got.Secrets) != 2 || got.Secrets[0].Name != "SHARED_KEY" || got.Secrets[0].SourceFolder != "/polorg" ||
 		got.Secrets[1].Name != "WEB_TOKEN" || got.Secrets[1].SourceFolder != "/polorg/web" {
@@ -141,11 +174,20 @@ automations:
 	if err != nil {
 		t.Fatalf("GetFolderPolicy(bobby): %v", err)
 	}
-	if gotWriter.CanManageSecrets {
-		t.Fatal("expected CanManageSecrets=false for writer")
+	if !gotWriter.CanViewSecrets || gotWriter.CanManageSecrets {
+		t.Fatalf("expected CanViewSecrets=true and CanManageSecrets=false for writer, got view=%v manage=%v", gotWriter.CanViewSecrets, gotWriter.CanManageSecrets)
 	}
 	if len(gotWriter.Secrets) != 2 || gotWriter.Secrets[0].SecretId != "" || gotWriter.Secrets[0].SourceFolder != "" || len(gotWriter.Secrets[0].Paths) != 0 {
 		t.Fatalf("writer should see names only, got %+v", gotWriter.Secrets)
+	}
+
+	// 2b. Account contributor cannot view secret names (CanViewSecrets=false, Secrets empty).
+	gotContrib, err := h.Automation.GetFolderPolicy(carol, &corev1.GetFolderPolicyRequest{Path: "/polorg/web/src"})
+	if err != nil {
+		t.Fatalf("GetFolderPolicy(carol): %v", err)
+	}
+	if gotContrib.CanViewSecrets || gotContrib.CanManageSecrets || len(gotContrib.Secrets) != 0 {
+		t.Fatalf("contributor should have restricted secrets, got view=%v manage=%v secrets=%+v", gotContrib.CanViewSecrets, gotContrib.CanManageSecrets, gotContrib.Secrets)
 	}
 
 	// 3. Unauthorized outsider is denied on private folder.

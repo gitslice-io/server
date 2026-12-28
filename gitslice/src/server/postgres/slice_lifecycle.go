@@ -73,9 +73,6 @@ func (s *SliceStore) Rename(ctx context.Context, sliceID, newName string) (*core
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `update path_intents set slice_slug = $2 where slice_id = $1`, sliceID, newName); err != nil {
-			return err
-		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -85,6 +82,27 @@ func (s *SliceStore) Rename(ctx context.Context, sliceID, newName string) (*core
 
 // SetDescription sets the slice's description ("" clears it).
 func (s *SliceStore) SetDescription(ctx context.Context, sliceID, description string) (*corev1.Slice, error) {
+	if _, _, hasGuard := storage.ExpectedAccountRefFrom(ctx); hasGuard {
+		if err := execInTx(ctx, s.db, func(tx *sql.Tx) error {
+			if err := verifyExpectedAccountRefFromContextTx(ctx, tx, s.db, ""); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `
+				update slices set description = $2, updated_at = now()
+				where id = $1 and deleted_at is null
+			`, sliceID, description)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err == nil && n == 0 {
+				return ErrNotFound
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return s.Get(ctx, sliceID)
+	}
 	res, err := s.db.ExecContext(ctx, `
 		update slices set description = $2, updated_at = now()
 		where id = $1 and deleted_at is null
@@ -104,6 +122,25 @@ func (s *SliceStore) SetMergeOnSubmit(ctx context.Context, sliceID string, enabl
 		update slices set merge_on_submit = $2, updated_at = now()
 		where id = $1 and deleted_at is null
 	`, sliceID, enabled)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.Get(ctx, sliceID)
+}
+
+// SetMergeQueueMode configures the slice's speculative merge queue mode.
+func (s *SliceStore) SetMergeQueueMode(ctx context.Context, sliceID, mode string) (*corev1.Slice, error) {
+	norm, err := storage.NormalizeMergeQueueMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		update slices set merge_queue_mode = $2, updated_at = now()
+		where id = $1 and deleted_at is null
+	`, sliceID, norm)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +206,6 @@ func (s *SliceStore) Retire(ctx context.Context, sliceID string) error {
 		for _, stmt := range []string{
 			`delete from slice_included_paths where slice_id = $1`,
 			`delete from slice_git_mirrors where slice_id = $1`,
-			`delete from path_intents where slice_id = $1`,
 			`update slices set deleted_at = now(), updated_at = now() where id = $1`,
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, sliceID); err != nil {

@@ -82,6 +82,9 @@ const (
 	// SliceServiceSetSliceMergeOnSubmitProcedure is the fully-qualified name of the SliceService's
 	// SetSliceMergeOnSubmit RPC.
 	SliceServiceSetSliceMergeOnSubmitProcedure = "/gitslice.core.v1.SliceService/SetSliceMergeOnSubmit"
+	// SliceServiceSetSliceMergeQueueModeProcedure is the fully-qualified name of the SliceService's
+	// SetSliceMergeQueueMode RPC.
+	SliceServiceSetSliceMergeQueueModeProcedure = "/gitslice.core.v1.SliceService/SetSliceMergeQueueMode"
 	// SliceServiceGetSliceGitMirrorProcedure is the fully-qualified name of the SliceService's
 	// GetSliceGitMirror RPC.
 	SliceServiceGetSliceGitMirrorProcedure = "/gitslice.core.v1.SliceService/GetSliceGitMirror"
@@ -94,6 +97,15 @@ const (
 	// SliceServicePushSliceGitMirrorProcedure is the fully-qualified name of the SliceService's
 	// PushSliceGitMirror RPC.
 	SliceServicePushSliceGitMirrorProcedure = "/gitslice.core.v1.SliceService/PushSliceGitMirror"
+	// SliceServiceReconcileSliceGitMirrorProcedure is the fully-qualified name of the SliceService's
+	// ReconcileSliceGitMirror RPC.
+	SliceServiceReconcileSliceGitMirrorProcedure = "/gitslice.core.v1.SliceService/ReconcileSliceGitMirror"
+	// SliceServiceSetSliceGitMirrorPausedProcedure is the fully-qualified name of the SliceService's
+	// SetSliceGitMirrorPaused RPC.
+	SliceServiceSetSliceGitMirrorPausedProcedure = "/gitslice.core.v1.SliceService/SetSliceGitMirrorPaused"
+	// SliceServiceDismissSliceGitMirrorAlertProcedure is the fully-qualified name of the SliceService's
+	// DismissSliceGitMirrorAlert RPC.
+	SliceServiceDismissSliceGitMirrorAlertProcedure = "/gitslice.core.v1.SliceService/DismissSliceGitMirrorAlert"
 	// SliceServiceCreateTagProcedure is the fully-qualified name of the SliceService's CreateTag RPC.
 	SliceServiceCreateTagProcedure = "/gitslice.core.v1.SliceService/CreateTag"
 	// SliceServiceListTagsProcedure is the fully-qualified name of the SliceService's ListTags RPC.
@@ -158,6 +170,9 @@ type SliceServiceClient interface {
 	// SetSliceMergeOnSubmit turns merging stale changesets on submit on or off
 	// (Slice.merge_on_submit). Owners and admins of its account may change it.
 	SetSliceMergeOnSubmit(context.Context, *connect.Request[v1.SetSliceMergeOnSubmitRequest]) (*connect.Response[v1.Slice], error)
+	// SetSliceMergeQueueMode configures opt-in speculative path-disjoint
+	// auto-rebase ("off" or "path_disjoint_auto_rebase") on a slice.
+	SetSliceMergeQueueMode(context.Context, *connect.Request[v1.SetSliceMergeQueueModeRequest]) (*connect.Response[v1.Slice], error)
 	// Git mirrors (design/35_git_mirrors.md): the server pushes the slice's
 	// history and tags to a Git repository elsewhere, such as GitHub, after
 	// every landing and tag. Owners and admins of the slice's account see and
@@ -169,6 +184,16 @@ type SliceServiceClient interface {
 	DeleteSliceGitMirror(context.Context, *connect.Request[v1.DeleteSliceGitMirrorRequest]) (*connect.Response[v1.Empty], error)
 	// PushSliceGitMirror pushes now, skipping any retry wait.
 	PushSliceGitMirror(context.Context, *connect.Request[v1.PushSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error)
+	// Compare a diverged push mirror or confirm a previously reviewed match.
+	ReconcileSliceGitMirror(context.Context, *connect.Request[v1.ReconcileSliceGitMirrorRequest]) (*connect.Response[v1.ReconcileSliceGitMirrorResponse], error)
+	// SetSliceGitMirrorPaused pauses or resumes automatic mirroring without
+	// deleting the mirror configuration. Pausing clears inbox alerts; resuming
+	// queues an immediate sync.
+	SetSliceGitMirrorPaused(context.Context, *connect.Request[v1.SetSliceGitMirrorPausedRequest]) (*connect.Response[v1.SliceGitMirror], error)
+	// DismissSliceGitMirrorAlert hides the current mirror alert from the
+	// inbox until the mirror recovers, is retried, or fails with a different
+	// category.
+	DismissSliceGitMirrorAlert(context.Context, *connect.Request[v1.DismissSliceGitMirrorAlertRequest]) (*connect.Response[v1.SliceGitMirror], error)
 	// CreateTag names a native commit for this slice, for releases. Tags are
 	// immutable: creating an existing name again succeeds only for the same
 	// commit. Requires write access. The Git projection publishes each tag as
@@ -301,6 +326,12 @@ func NewSliceServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(sliceServiceMethods.ByName("SetSliceMergeOnSubmit")),
 			connect.WithClientOptions(opts...),
 		),
+		setSliceMergeQueueMode: connect.NewClient[v1.SetSliceMergeQueueModeRequest, v1.Slice](
+			httpClient,
+			baseURL+SliceServiceSetSliceMergeQueueModeProcedure,
+			connect.WithSchema(sliceServiceMethods.ByName("SetSliceMergeQueueMode")),
+			connect.WithClientOptions(opts...),
+		),
 		getSliceGitMirror: connect.NewClient[v1.GetSliceGitMirrorRequest, v1.SliceGitMirror](
 			httpClient,
 			baseURL+SliceServiceGetSliceGitMirrorProcedure,
@@ -323,6 +354,24 @@ func NewSliceServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			httpClient,
 			baseURL+SliceServicePushSliceGitMirrorProcedure,
 			connect.WithSchema(sliceServiceMethods.ByName("PushSliceGitMirror")),
+			connect.WithClientOptions(opts...),
+		),
+		reconcileSliceGitMirror: connect.NewClient[v1.ReconcileSliceGitMirrorRequest, v1.ReconcileSliceGitMirrorResponse](
+			httpClient,
+			baseURL+SliceServiceReconcileSliceGitMirrorProcedure,
+			connect.WithSchema(sliceServiceMethods.ByName("ReconcileSliceGitMirror")),
+			connect.WithClientOptions(opts...),
+		),
+		setSliceGitMirrorPaused: connect.NewClient[v1.SetSliceGitMirrorPausedRequest, v1.SliceGitMirror](
+			httpClient,
+			baseURL+SliceServiceSetSliceGitMirrorPausedProcedure,
+			connect.WithSchema(sliceServiceMethods.ByName("SetSliceGitMirrorPaused")),
+			connect.WithClientOptions(opts...),
+		),
+		dismissSliceGitMirrorAlert: connect.NewClient[v1.DismissSliceGitMirrorAlertRequest, v1.SliceGitMirror](
+			httpClient,
+			baseURL+SliceServiceDismissSliceGitMirrorAlertProcedure,
+			connect.WithSchema(sliceServiceMethods.ByName("DismissSliceGitMirrorAlert")),
 			connect.WithClientOptions(opts...),
 		),
 		createTag: connect.NewClient[v1.CreateTagRequest, v1.Tag](
@@ -383,10 +432,14 @@ type sliceServiceClient struct {
 	setSliceArchived            *connect.Client[v1.SetSliceArchivedRequest, v1.Slice]
 	setSliceDescription         *connect.Client[v1.SetSliceDescriptionRequest, v1.Slice]
 	setSliceMergeOnSubmit       *connect.Client[v1.SetSliceMergeOnSubmitRequest, v1.Slice]
+	setSliceMergeQueueMode      *connect.Client[v1.SetSliceMergeQueueModeRequest, v1.Slice]
 	getSliceGitMirror           *connect.Client[v1.GetSliceGitMirrorRequest, v1.SliceGitMirror]
 	setSliceGitMirror           *connect.Client[v1.SetSliceGitMirrorRequest, v1.SliceGitMirror]
 	deleteSliceGitMirror        *connect.Client[v1.DeleteSliceGitMirrorRequest, v1.Empty]
 	pushSliceGitMirror          *connect.Client[v1.PushSliceGitMirrorRequest, v1.SliceGitMirror]
+	reconcileSliceGitMirror     *connect.Client[v1.ReconcileSliceGitMirrorRequest, v1.ReconcileSliceGitMirrorResponse]
+	setSliceGitMirrorPaused     *connect.Client[v1.SetSliceGitMirrorPausedRequest, v1.SliceGitMirror]
+	dismissSliceGitMirrorAlert  *connect.Client[v1.DismissSliceGitMirrorAlertRequest, v1.SliceGitMirror]
 	createTag                   *connect.Client[v1.CreateTagRequest, v1.Tag]
 	listTags                    *connect.Client[v1.ListTagsRequest, v1.ListTagsResponse]
 	listSliceMembers            *connect.Client[v1.ListSliceMembersRequest, v1.ListSliceMembersResponse]
@@ -480,6 +533,11 @@ func (c *sliceServiceClient) SetSliceMergeOnSubmit(ctx context.Context, req *con
 	return c.setSliceMergeOnSubmit.CallUnary(ctx, req)
 }
 
+// SetSliceMergeQueueMode calls gitslice.core.v1.SliceService.SetSliceMergeQueueMode.
+func (c *sliceServiceClient) SetSliceMergeQueueMode(ctx context.Context, req *connect.Request[v1.SetSliceMergeQueueModeRequest]) (*connect.Response[v1.Slice], error) {
+	return c.setSliceMergeQueueMode.CallUnary(ctx, req)
+}
+
 // GetSliceGitMirror calls gitslice.core.v1.SliceService.GetSliceGitMirror.
 func (c *sliceServiceClient) GetSliceGitMirror(ctx context.Context, req *connect.Request[v1.GetSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error) {
 	return c.getSliceGitMirror.CallUnary(ctx, req)
@@ -498,6 +556,21 @@ func (c *sliceServiceClient) DeleteSliceGitMirror(ctx context.Context, req *conn
 // PushSliceGitMirror calls gitslice.core.v1.SliceService.PushSliceGitMirror.
 func (c *sliceServiceClient) PushSliceGitMirror(ctx context.Context, req *connect.Request[v1.PushSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error) {
 	return c.pushSliceGitMirror.CallUnary(ctx, req)
+}
+
+// ReconcileSliceGitMirror calls gitslice.core.v1.SliceService.ReconcileSliceGitMirror.
+func (c *sliceServiceClient) ReconcileSliceGitMirror(ctx context.Context, req *connect.Request[v1.ReconcileSliceGitMirrorRequest]) (*connect.Response[v1.ReconcileSliceGitMirrorResponse], error) {
+	return c.reconcileSliceGitMirror.CallUnary(ctx, req)
+}
+
+// SetSliceGitMirrorPaused calls gitslice.core.v1.SliceService.SetSliceGitMirrorPaused.
+func (c *sliceServiceClient) SetSliceGitMirrorPaused(ctx context.Context, req *connect.Request[v1.SetSliceGitMirrorPausedRequest]) (*connect.Response[v1.SliceGitMirror], error) {
+	return c.setSliceGitMirrorPaused.CallUnary(ctx, req)
+}
+
+// DismissSliceGitMirrorAlert calls gitslice.core.v1.SliceService.DismissSliceGitMirrorAlert.
+func (c *sliceServiceClient) DismissSliceGitMirrorAlert(ctx context.Context, req *connect.Request[v1.DismissSliceGitMirrorAlertRequest]) (*connect.Response[v1.SliceGitMirror], error) {
+	return c.dismissSliceGitMirrorAlert.CallUnary(ctx, req)
 }
 
 // CreateTag calls gitslice.core.v1.SliceService.CreateTag.
@@ -576,6 +649,9 @@ type SliceServiceHandler interface {
 	// SetSliceMergeOnSubmit turns merging stale changesets on submit on or off
 	// (Slice.merge_on_submit). Owners and admins of its account may change it.
 	SetSliceMergeOnSubmit(context.Context, *connect.Request[v1.SetSliceMergeOnSubmitRequest]) (*connect.Response[v1.Slice], error)
+	// SetSliceMergeQueueMode configures opt-in speculative path-disjoint
+	// auto-rebase ("off" or "path_disjoint_auto_rebase") on a slice.
+	SetSliceMergeQueueMode(context.Context, *connect.Request[v1.SetSliceMergeQueueModeRequest]) (*connect.Response[v1.Slice], error)
 	// Git mirrors (design/35_git_mirrors.md): the server pushes the slice's
 	// history and tags to a Git repository elsewhere, such as GitHub, after
 	// every landing and tag. Owners and admins of the slice's account see and
@@ -587,6 +663,16 @@ type SliceServiceHandler interface {
 	DeleteSliceGitMirror(context.Context, *connect.Request[v1.DeleteSliceGitMirrorRequest]) (*connect.Response[v1.Empty], error)
 	// PushSliceGitMirror pushes now, skipping any retry wait.
 	PushSliceGitMirror(context.Context, *connect.Request[v1.PushSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error)
+	// Compare a diverged push mirror or confirm a previously reviewed match.
+	ReconcileSliceGitMirror(context.Context, *connect.Request[v1.ReconcileSliceGitMirrorRequest]) (*connect.Response[v1.ReconcileSliceGitMirrorResponse], error)
+	// SetSliceGitMirrorPaused pauses or resumes automatic mirroring without
+	// deleting the mirror configuration. Pausing clears inbox alerts; resuming
+	// queues an immediate sync.
+	SetSliceGitMirrorPaused(context.Context, *connect.Request[v1.SetSliceGitMirrorPausedRequest]) (*connect.Response[v1.SliceGitMirror], error)
+	// DismissSliceGitMirrorAlert hides the current mirror alert from the
+	// inbox until the mirror recovers, is retried, or fails with a different
+	// category.
+	DismissSliceGitMirrorAlert(context.Context, *connect.Request[v1.DismissSliceGitMirrorAlertRequest]) (*connect.Response[v1.SliceGitMirror], error)
 	// CreateTag names a native commit for this slice, for releases. Tags are
 	// immutable: creating an existing name again succeeds only for the same
 	// commit. Requires write access. The Git projection publishes each tag as
@@ -715,6 +801,12 @@ func NewSliceServiceHandler(svc SliceServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(sliceServiceMethods.ByName("SetSliceMergeOnSubmit")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sliceServiceSetSliceMergeQueueModeHandler := connect.NewUnaryHandler(
+		SliceServiceSetSliceMergeQueueModeProcedure,
+		svc.SetSliceMergeQueueMode,
+		connect.WithSchema(sliceServiceMethods.ByName("SetSliceMergeQueueMode")),
+		connect.WithHandlerOptions(opts...),
+	)
 	sliceServiceGetSliceGitMirrorHandler := connect.NewUnaryHandler(
 		SliceServiceGetSliceGitMirrorProcedure,
 		svc.GetSliceGitMirror,
@@ -737,6 +829,24 @@ func NewSliceServiceHandler(svc SliceServiceHandler, opts ...connect.HandlerOpti
 		SliceServicePushSliceGitMirrorProcedure,
 		svc.PushSliceGitMirror,
 		connect.WithSchema(sliceServiceMethods.ByName("PushSliceGitMirror")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sliceServiceReconcileSliceGitMirrorHandler := connect.NewUnaryHandler(
+		SliceServiceReconcileSliceGitMirrorProcedure,
+		svc.ReconcileSliceGitMirror,
+		connect.WithSchema(sliceServiceMethods.ByName("ReconcileSliceGitMirror")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sliceServiceSetSliceGitMirrorPausedHandler := connect.NewUnaryHandler(
+		SliceServiceSetSliceGitMirrorPausedProcedure,
+		svc.SetSliceGitMirrorPaused,
+		connect.WithSchema(sliceServiceMethods.ByName("SetSliceGitMirrorPaused")),
+		connect.WithHandlerOptions(opts...),
+	)
+	sliceServiceDismissSliceGitMirrorAlertHandler := connect.NewUnaryHandler(
+		SliceServiceDismissSliceGitMirrorAlertProcedure,
+		svc.DismissSliceGitMirrorAlert,
+		connect.WithSchema(sliceServiceMethods.ByName("DismissSliceGitMirrorAlert")),
 		connect.WithHandlerOptions(opts...),
 	)
 	sliceServiceCreateTagHandler := connect.NewUnaryHandler(
@@ -811,6 +921,8 @@ func NewSliceServiceHandler(svc SliceServiceHandler, opts ...connect.HandlerOpti
 			sliceServiceSetSliceDescriptionHandler.ServeHTTP(w, r)
 		case SliceServiceSetSliceMergeOnSubmitProcedure:
 			sliceServiceSetSliceMergeOnSubmitHandler.ServeHTTP(w, r)
+		case SliceServiceSetSliceMergeQueueModeProcedure:
+			sliceServiceSetSliceMergeQueueModeHandler.ServeHTTP(w, r)
 		case SliceServiceGetSliceGitMirrorProcedure:
 			sliceServiceGetSliceGitMirrorHandler.ServeHTTP(w, r)
 		case SliceServiceSetSliceGitMirrorProcedure:
@@ -819,6 +931,12 @@ func NewSliceServiceHandler(svc SliceServiceHandler, opts ...connect.HandlerOpti
 			sliceServiceDeleteSliceGitMirrorHandler.ServeHTTP(w, r)
 		case SliceServicePushSliceGitMirrorProcedure:
 			sliceServicePushSliceGitMirrorHandler.ServeHTTP(w, r)
+		case SliceServiceReconcileSliceGitMirrorProcedure:
+			sliceServiceReconcileSliceGitMirrorHandler.ServeHTTP(w, r)
+		case SliceServiceSetSliceGitMirrorPausedProcedure:
+			sliceServiceSetSliceGitMirrorPausedHandler.ServeHTTP(w, r)
+		case SliceServiceDismissSliceGitMirrorAlertProcedure:
+			sliceServiceDismissSliceGitMirrorAlertHandler.ServeHTTP(w, r)
 		case SliceServiceCreateTagProcedure:
 			sliceServiceCreateTagHandler.ServeHTTP(w, r)
 		case SliceServiceListTagsProcedure:
@@ -908,6 +1026,10 @@ func (UnimplementedSliceServiceHandler) SetSliceMergeOnSubmit(context.Context, *
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.SetSliceMergeOnSubmit is not implemented"))
 }
 
+func (UnimplementedSliceServiceHandler) SetSliceMergeQueueMode(context.Context, *connect.Request[v1.SetSliceMergeQueueModeRequest]) (*connect.Response[v1.Slice], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.SetSliceMergeQueueMode is not implemented"))
+}
+
 func (UnimplementedSliceServiceHandler) GetSliceGitMirror(context.Context, *connect.Request[v1.GetSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.GetSliceGitMirror is not implemented"))
 }
@@ -922,6 +1044,18 @@ func (UnimplementedSliceServiceHandler) DeleteSliceGitMirror(context.Context, *c
 
 func (UnimplementedSliceServiceHandler) PushSliceGitMirror(context.Context, *connect.Request[v1.PushSliceGitMirrorRequest]) (*connect.Response[v1.SliceGitMirror], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.PushSliceGitMirror is not implemented"))
+}
+
+func (UnimplementedSliceServiceHandler) ReconcileSliceGitMirror(context.Context, *connect.Request[v1.ReconcileSliceGitMirrorRequest]) (*connect.Response[v1.ReconcileSliceGitMirrorResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.ReconcileSliceGitMirror is not implemented"))
+}
+
+func (UnimplementedSliceServiceHandler) SetSliceGitMirrorPaused(context.Context, *connect.Request[v1.SetSliceGitMirrorPausedRequest]) (*connect.Response[v1.SliceGitMirror], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.SetSliceGitMirrorPaused is not implemented"))
+}
+
+func (UnimplementedSliceServiceHandler) DismissSliceGitMirrorAlert(context.Context, *connect.Request[v1.DismissSliceGitMirrorAlertRequest]) (*connect.Response[v1.SliceGitMirror], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("gitslice.core.v1.SliceService.DismissSliceGitMirrorAlert is not implemented"))
 }
 
 func (UnimplementedSliceServiceHandler) CreateTag(context.Context, *connect.Request[v1.CreateTagRequest]) (*connect.Response[v1.Tag], error) {

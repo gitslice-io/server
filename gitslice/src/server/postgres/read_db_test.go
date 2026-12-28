@@ -366,16 +366,13 @@ func TestReadDBRoutingAndFallback(t *testing.T) {
 		if strings.Contains(query, "from refs") {
 			return &cannedSQLRows{cols: []string{"commit_id"}, rows: [][]driver.Value{{"sha256:head"}}}, true
 		}
-		if strings.Contains(query, "from commits") && len(args) > 0 && args[0] == "sha256:head" {
+		if strings.Contains(query, "with recursive chain") && len(args) > 0 && args[0] == "sha256:head" {
 			return &cannedSQLRows{
-				cols: []string{"id", "parent_ids", "first_parent_id", "root_tree_id", "author", "message", "created_at", "changed_paths"},
-				rows: [][]driver.Value{{"sha256:head", []byte(`["sha256:stop"]`), "sha256:stop", "sha256:t2", "alice", "head", now, []byte(`["/acme/a.txt"]`)}},
-			}, true
-		}
-		if strings.Contains(query, "from commits") && len(args) > 0 && args[0] == "sha256:stop" {
-			return &cannedSQLRows{
-				cols: []string{"id", "parent_ids", "first_parent_id", "root_tree_id", "author", "message", "created_at", "changed_paths"},
-				rows: [][]driver.Value{{"sha256:stop", []byte(`[]`), "", "sha256:t1", "alice", "stop", now, []byte(`[]`)}},
+				cols: []string{"id", "parent_ids", "root_tree_id", "author", "message", "created_at", "changed_paths"},
+				rows: [][]driver.Value{
+					{"sha256:head", []byte(`["sha256:stop"]`), "sha256:t2", "alice", "head", now, []byte(`["/acme/a.txt"]`)},
+					{"sha256:stop", []byte(`[]`), "sha256:t1", "alice", "stop", now, []byte(`[]`)},
+				},
 			}, true
 		}
 		return nil, false
@@ -554,10 +551,10 @@ func TestReadDBRoutingAndFallback(t *testing.T) {
 				if strings.Contains(query, "from refs") {
 					return &cannedSQLRows{cols: []string{"commit_id"}, rows: [][]driver.Value{{"sha256:old"}}}, true
 				}
-				if strings.Contains(query, "from commits") && len(args) > 0 && args[0] == "sha256:old" {
+				if strings.Contains(query, "with recursive chain") && len(args) > 0 && args[0] == "sha256:old" {
 					return &cannedSQLRows{
-						cols: []string{"id", "parent_ids", "first_parent_id", "root_tree_id", "author", "message", "created_at", "changed_paths"},
-						rows: [][]driver.Value{{"sha256:old", []byte(`[]`), "", "sha256:t0", "alice", "old", now, []byte(`[]`)}},
+						cols: []string{"id", "parent_ids", "root_tree_id", "author", "message", "created_at", "changed_paths"},
+						rows: [][]driver.Value{{"sha256:old", []byte(`[]`), "sha256:t0", "alice", "old", now, []byte(`[]`)}},
 					}, true
 				}
 				return &emptyRecordingRows{}, true
@@ -566,16 +563,13 @@ func TestReadDBRoutingAndFallback(t *testing.T) {
 			if strings.Contains(query, "from refs") {
 				return &cannedSQLRows{cols: []string{"commit_id"}, rows: [][]driver.Value{{"sha256:head"}}}, true
 			}
-			if strings.Contains(query, "from commits") && len(args) > 0 && args[0] == "sha256:head" {
+			if strings.Contains(query, "with recursive chain") && len(args) > 0 && args[0] == "sha256:head" {
 				return &cannedSQLRows{
-					cols: []string{"id", "parent_ids", "first_parent_id", "root_tree_id", "author", "message", "created_at", "changed_paths"},
-					rows: [][]driver.Value{{"sha256:head", []byte(`["sha256:stop"]`), "sha256:stop", "sha256:t2", "alice", "head", now, []byte(`["/acme/a.txt"]`)}},
-				}, true
-			}
-			if strings.Contains(query, "from commits") && len(args) > 0 && args[0] == "sha256:stop" {
-				return &cannedSQLRows{
-					cols: []string{"id", "parent_ids", "first_parent_id", "root_tree_id", "author", "message", "created_at", "changed_paths"},
-					rows: [][]driver.Value{{"sha256:stop", []byte(`["sha256:old"]`), "sha256:old", "sha256:t1", "alice", "stop", now, []byte(`[]`)}},
+					cols: []string{"id", "parent_ids", "root_tree_id", "author", "message", "created_at", "changed_paths"},
+					rows: [][]driver.Value{
+						{"sha256:head", []byte(`["sha256:stop"]`), "sha256:t2", "alice", "head", now, []byte(`["/acme/a.txt"]`)},
+						{"sha256:stop", []byte(`["sha256:old"]`), "sha256:t1", "alice", "stop", now, []byte(`[]`)},
+					},
 				}, true
 			}
 			return &emptyRecordingRows{}, true
@@ -625,6 +619,9 @@ func TestReadDBRoutingAndFallback(t *testing.T) {
 	})
 	assertAllOpsOnDSN(t, "Repository.CurrentPathEntitiesByPaths", "replica", func() {
 		_, _ = db.Repository().CurrentPathEntitiesByPaths(ctx, DefaultTargetRef, []string{"/acme/a.txt"})
+	})
+	assertAllOpsOnDSN(t, "Repository.ExpandEntityLineage", "replica", func() {
+		_, _ = db.Repository().ExpandEntityLineage(ctx, []HistoryEntityRef{{AccountID: "a", EntityID: "e"}}, 4)
 	})
 	assertAllOpsOnDSN(t, "Repository.GitImportsForCommits", "replica", func() {
 		_, _ = db.Repository().GitImportsForCommits(ctx, []string{"sha256:c1"})

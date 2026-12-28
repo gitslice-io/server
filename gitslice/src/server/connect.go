@@ -47,7 +47,7 @@ func newPrincipalConnectHandler(resolve PrincipalResolver, handlers *service.Han
 	}
 	opts := []connect.HandlerOption{connect.WithInterceptors(connectMetricsInterceptor())}
 	mount := func(pattern string, handler http.Handler) {
-		mux.Handle(pattern, guard.connectMiddleware()(qosMW(handler)))
+		mux.Handle(pattern, guard.connectMiddleware()(qosMW(withStreamingHeaders(handler))))
 	}
 	// Shared-link preview images; anonymous by design (internal/socialcard).
 	var slices socialcard.SliceResolver
@@ -68,14 +68,16 @@ func newPrincipalConnectHandler(resolve PrincipalResolver, handlers *service.Han
 		}
 		handlers.Repository.ServePublicImageHTTP(w, r)
 	})))
-	// Bash automation checkout archive; authenticated by per-run bearer token.
-	mux.Handle("/automation-archive", limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Bash automation checkout archive (/automation-archive, /automation-archive/manifest, /automation-archive/blobs); authenticated by per-run bearer token.
+	archiveHandler := limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handlers == nil || handlers.AutomationRun == nil {
 			http.Error(w, "automations are not enabled on this server", http.StatusServiceUnavailable)
 			return
 		}
 		handlers.AutomationRun.ServeArchiveHTTP(w, r)
-	})))
+	}))
+	mux.Handle("/automation-archive", archiveHandler)
+	mux.Handle("/automation-archive/", archiveHandler)
 	// Automation run artifacts (PUT/GET /automation-artifacts/{name}, GET /automation-artifacts).
 	artifactsHandler := limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handlers.AutomationRun == nil {
@@ -96,6 +98,14 @@ func newPrincipalConnectHandler(resolve PrincipalResolver, handlers *service.Han
 	}))
 	mux.Handle("/automation-cache", cacheHandler)
 	mux.Handle("/automation-cache/", cacheHandler)
+	// Automation run SCIP code intelligence query & upload (GET/POST/PUT /automation-codeintel).
+	mux.Handle("/automation-codeintel", limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handlers == nil || handlers.AutomationRun == nil {
+			http.Error(w, "automations are not enabled on this server", http.StatusServiceUnavailable)
+			return
+		}
+		handlers.AutomationRun.ServeCodeIntelHTTP(w, r)
+	})))
 	// Async HTTP automation callbacks (POST /automation-callback/<run_id>/<sig>).
 	mux.Handle("/automation-callback/", limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if handlers.AutomationRun == nil {
@@ -103,6 +113,14 @@ func newPrincipalConnectHandler(resolve PrincipalResolver, handlers *service.Han
 			return
 		}
 		handlers.AutomationRun.ServeCallbackHTTP(w, r)
+	})))
+	// Authenticated inbound webhooks (POST /inbound-webhooks/<account>/<automation_id>).
+	mux.Handle("/inbound-webhooks/", limiters.httpIPMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handlers == nil || handlers.AutomationRun == nil {
+			http.Error(w, "automations are not enabled on this server", http.StatusServiceUnavailable)
+			return
+		}
+		handlers.AutomationRun.ServeInboundWebhookHTTP(w, r)
 	})))
 	// Self-hosted bash runner job claim (POST /automation-runner/claim, standard bearer auth).
 	mount("/automation-runner/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +146,22 @@ func newPrincipalConnectHandler(resolve PrincipalResolver, handlers *service.Han
 		}
 		handlers.Automation.ServeConfigValidateHTTP(w, r)
 	}))
+	// User-facing downloadable CI artifacts (GET /v1/artifacts/{run_id}/{name}).
+	mount("/v1/artifacts/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handlers == nil || handlers.Automation == nil {
+			http.Error(w, "artifacts are not enabled on this server", http.StatusServiceUnavailable)
+			return
+		}
+		handlers.Automation.ServeUserArtifactHTTP(w, r)
+	}))
+	// Slice release asset download & upload (GET/PUT /v1/releases/{release_id}/assets/{name}).
+	mount("/v1/releases/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handlers == nil || handlers.Release == nil {
+			http.Error(w, "releases are not enabled on this server", http.StatusServiceUnavailable)
+			return
+		}
+		handlers.Release.ServeAssetHTTP(w, r)
+	}))
 	// Hosted Streamable HTTP MCP endpoint (design/40_agent_onboarding.md).
 	mount("/mcp", mcpserver.NewHostedHTTPHandler(hostedMCPDeps(handlers, webBaseURL)))
 	mountConnectServices(mount, handlers, limiters, opts...)
@@ -145,6 +179,7 @@ func hostedMCPDeps(handlers *service.Handlers, webBaseURL string) mcpserver.Host
 	deps.Changesets = handlers.Changeset
 	deps.Checks = handlers.Check
 	deps.Stacks = handlers.Stack
+	deps.CodeIntel = handlers.CodeIntel
 	deps.Blobs = handlers.Blob
 	if handlers.Repository != nil {
 		if handlers.Repository.SearchIndex != nil {

@@ -3,13 +3,17 @@ package service
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/internal/analytics"
 	"gitslice.io/gitslice/server/internal/authz"
 	"gitslice.io/gitslice/server/internal/automations"
+	"gitslice.io/gitslice/server/service/internal/svckit"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,7 +31,15 @@ type diffValidator struct {
 	Slices     storage.SliceStore
 }
 
-const diffFileConcurrency = 64
+const (
+	diffFileConcurrency       = 16
+	globalDiffFileConcurrency = 16
+)
+
+// globalDiffFileSem bounds concurrent file blob reads and line-diff DP tables
+// across all in-flight DiffChangeset RPCs on the server so parallel browser
+// requests cannot multiply live diff heap past GOMEMLIMIT / MemoryMax.
+var globalDiffFileSem = make(chan struct{}, globalDiffFileConcurrency)
 
 func (s *ChangesetService) CreateChangeset(ctx context.Context, req *corev1.CreateChangesetRequest) (*corev1.Changeset, error) {
 	subjectID, err := requireSubject(ctx)
@@ -76,7 +88,10 @@ func (s *ChangesetService) CreateChangeset(ctx context.Context, req *corev1.Crea
 		releaseQuota()
 		return nil, grpcError(err)
 	}
-	s.linkMatchingIntents(ctx, slice.GetId(), subjectID, cs.GetId(), cs.GetTitle(), cs.GetDescription(), nil)
+	s.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
+	s.syncChangesetIssueLinks(ctx, slice.GetId(), cs)
+	s.populateLinkedIssues(ctx, subjectID, cs)
+	s.recordAutomationRunChangeset(ctx, cs.GetAuthoringSlice().GetAccount(), cs.GetId())
 	if err := s.resolveAuthors(ctx, cs); err != nil {
 		return nil, grpcError(err)
 	}
@@ -90,19 +105,48 @@ func (s *ChangesetService) GetChangeset(ctx context.Context, req *corev1.GetChan
 
 func (s *ChangesetService) ListChangesets(ctx context.Context, req *corev1.ListChangesetsRequest) (*corev1.ListChangesetsResponse, error) {
 	subjectID := optionalSubject(ctx)
-	if req.AuthoringSlice == nil {
-		return nil, status.Error(codes.InvalidArgument, "authoring slice is required")
-	}
-	if _, err := resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, req.AuthoringSlice, authz.ActionRead); err != nil {
-		return nil, err
-	}
-	filter := storage.ChangesetListFilter{
-		Slice:     req.AuthoringSlice,
-		Statuses:  listStatuses(req),
-		Query:     req.Query,
-		Limit:     int(req.Limit),
-		PageToken: req.PageToken,
-		Summary:   req.Summary,
+	var (
+		slice      *corev1.Slice
+		sliceByKey map[string]*corev1.Slice
+		filter     = storage.ChangesetListFilter{
+			Statuses:  listStatuses(req),
+			Query:     req.Query,
+			Limit:     int(req.Limit),
+			PageToken: req.PageToken,
+			Summary:   req.Summary,
+		}
+	)
+	hasSlice := req.AuthoringSlice != nil && (strings.TrimSpace(req.AuthoringSlice.Account) != "" || strings.TrimSpace(req.AuthoringSlice.Slice) != "")
+	switch {
+	case hasSlice:
+		var err error
+		slice, err = resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, req.AuthoringSlice, authz.ActionRead)
+		if err != nil {
+			return nil, err
+		}
+		filter.Slice = req.AuthoringSlice
+	case strings.TrimSpace(req.Account) != "":
+		refs, byKey, err := s.readableAccountSlices(ctx, subjectID, req.Account)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) == 0 {
+			return &corev1.ListChangesetsResponse{}, nil
+		}
+		filter.Slices = refs
+		sliceByKey = byKey
+	case req.AllAccessible:
+		refs, byKey, err := s.readableAllSlices(ctx, subjectID)
+		if err != nil {
+			return nil, err
+		}
+		if len(refs) == 0 {
+			return &corev1.ListChangesetsResponse{}, nil
+		}
+		filter.Slices = refs
+		sliceByKey = byKey
+	default:
+		return nil, status.Error(codes.InvalidArgument, "authoring slice or account is required")
 	}
 	if author := strings.TrimSpace(req.Author); author != "" {
 		filter.FilterAuthor = true
@@ -120,21 +164,242 @@ func (s *ChangesetService) ListChangesets(ctx context.Context, req *corev1.ListC
 		}
 		return nil, grpcError(err)
 	}
-	for _, cs := range changesets {
-		storage.PopulateChangesetHandles(cs)
-	}
-	s.populateExternalPRs(ctx, changesets...)
-	if err := s.resolveAuthors(ctx, changesets...); err != nil {
-		return nil, grpcError(err)
+	if len(changesets) > 0 {
+		for _, cs := range changesets {
+			storage.PopulateChangesetHandles(cs)
+		}
+		evalSvc := s.withListEvalCache()
+
+		openIndices := make([]int, 0, len(changesets))
+		for i, cs := range changesets {
+			if cs == nil {
+				continue
+			}
+			st := strings.ToLower(strings.TrimSpace(cs.GetStatus()))
+			if st != "submitted" && st != "abandoned" {
+				openIndices = append(openIndices, i)
+			}
+		}
+
+		var (
+			checkRows    map[string][]storage.CheckRunStatusRow
+			reviewCounts map[string]storage.ChangesetReviewCounts
+			externalPRs  map[string]*corev1.ExternalPullRequest
+			wg           sync.WaitGroup
+		)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			checkRows = s.fetchCheckSummaryRows(ctx, changesets...)
+		}()
+		go func() {
+			defer wg.Done()
+			reviewCounts = s.fetchReviewSummaryCounts(ctx, changesets...)
+		}()
+		go func() {
+			defer wg.Done()
+			externalPRs = s.fetchExternalPRs(ctx, changesets...)
+		}()
+
+		if len(openIndices) > 0 {
+			const maxEvalWorkers = 8
+			workers := min(maxEvalWorkers, len(openIndices))
+			jobs := make(chan int, len(openIndices))
+			for _, idx := range openIndices {
+				jobs <- idx
+			}
+			close(jobs)
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						cs := changesets[idx]
+						csSlice := slice
+						if csSlice == nil && cs.GetAuthoringSlice() != nil {
+							csSlice = sliceByKey[sliceRefMapKey(cs.GetAuthoringSlice())]
+						}
+						evalSvc.populateApprovalStatusWithSlice(ctx, cs, csSlice)
+						evalSvc.populateCIApprovalStatusWithSlice(ctx, cs, csSlice)
+					}
+				}()
+			}
+		}
+		wg.Wait()
+
+		applyCheckSummaries(changesets, checkRows)
+		applyReviewSummaries(changesets, reviewCounts)
+		applyExternalPRs(changesets, externalPRs)
+		if err := evalSvc.resolveAuthors(ctx, changesets...); err != nil {
+			return nil, grpcError(err)
+		}
 	}
 	return &corev1.ListChangesetsResponse{Changesets: changesets, NextPageToken: nextPageToken}, nil
 }
 
+func sliceRefMapKey(ref *corev1.SliceRef) string {
+	if ref == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(ref.GetAccount())) + "/" + strings.ToLower(strings.TrimSpace(ref.GetSlice()))
+}
+
+func (s *ChangesetService) readableAllSlices(
+	ctx context.Context,
+	subjectID string,
+) ([]*corev1.SliceRef, map[string]*corev1.Slice, error) {
+	if strings.TrimSpace(subjectID) == "" {
+		return nil, nil, status.Error(codes.Unauthenticated, "authentication required")
+	}
+	p, scoped := svckit.SliceScopedPrincipal(ctx, subjectID)
+	if scoped && len(p.SliceIDs) == 0 {
+		return nil, nil, nil
+	}
+	accounts, err := s.Auth.ListSubjectAccountSlugs(ctx, subjectID)
+	if err != nil {
+		return nil, nil, grpcError(err)
+	}
+
+	type acctResult struct {
+		refs  []*corev1.SliceRef
+		byKey map[string]*corev1.Slice
+		err   error
+	}
+	acctResults := make([]acctResult, len(accounts))
+	var (
+		shared    []storage.SharedSlice
+		sharedErr error
+		wg        sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		shared, sharedErr = s.Slices.ListShared(ctx, subjectID)
+	}()
+
+	if len(accounts) > 0 {
+		const maxAccountWorkers = 8
+		workers := min(maxAccountWorkers, len(accounts))
+		jobs := make(chan int, len(accounts))
+		for i := range accounts {
+			jobs <- i
+		}
+		close(jobs)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					// Accounts returned by ListSubjectAccountSlugs already have
+					// subjectID as a member, so visibilityMode is "all" without
+					// redundant AccountKind / canAuthorizeAccount round-trips.
+					refs, byKey, aerr := s.listReadableAccountSlices(ctx, subjectID, accounts[i], "all", scoped, p)
+					acctResults[i] = acctResult{refs: refs, byKey: byKey, err: aerr}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+
+	var (
+		refs  []*corev1.SliceRef
+		byKey = make(map[string]*corev1.Slice)
+	)
+	for _, res := range acctResults {
+		if res.err != nil {
+			return nil, nil, res.err
+		}
+		for _, ref := range res.refs {
+			key := sliceRefMapKey(ref)
+			if _, dup := byKey[key]; dup {
+				continue
+			}
+			byKey[key] = res.byKey[key]
+			refs = append(refs, ref)
+		}
+	}
+	if sharedErr != nil {
+		return nil, nil, grpcError(sharedErr)
+	}
+	authorizer := authz.New(s.Auth)
+	for _, item := range shared {
+		sl := item.Slice
+		if sl == nil || sl.GetRef() == nil {
+			continue
+		}
+		if scoped && (!p.AllowsSlice(sl.GetId()) || authorizer.Authorize(ctx, subjectID, sl, authz.ActionRead) != nil) {
+			continue
+		}
+		key := sliceRefMapKey(sl.GetRef())
+		if _, dup := byKey[key]; dup {
+			continue
+		}
+		byKey[key] = sl
+		refs = append(refs, sl.GetRef())
+	}
+	return refs, byKey, nil
+}
+
+func (s *ChangesetService) readableAccountSlices(
+	ctx context.Context,
+	subjectID, rawAccount string,
+) ([]*corev1.SliceRef, map[string]*corev1.Slice, error) {
+	vis, err := svckit.ResolveAccountSliceVisibility(ctx, s.Auth, subjectID, rawAccount)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.listReadableAccountSlices(ctx, subjectID, vis.Account, vis.VisibilityMode, vis.Scoped, vis.Principal)
+}
+
+func (s *ChangesetService) listReadableAccountSlices(
+	ctx context.Context,
+	subjectID, rawAccount, visibilityMode string,
+	scoped bool,
+	p authctx.Principal,
+) ([]*corev1.SliceRef, map[string]*corev1.Slice, error) {
+	listed, err := svckit.ListReadableAccountSlices(
+		ctx,
+		s.Auth,
+		s.Slices,
+		subjectID,
+		rawAccount,
+		visibilityMode,
+		scoped,
+		p,
+		maxSlicePageSize,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	refs := make([]*corev1.SliceRef, 0, len(listed))
+	byKey := make(map[string]*corev1.Slice, len(listed))
+	for _, sl := range listed {
+		if sl == nil || sl.GetRef() == nil {
+			continue
+		}
+		key := sliceRefMapKey(sl.GetRef())
+		if _, dup := byKey[key]; dup {
+			continue
+		}
+		byKey[key] = sl
+		refs = append(refs, sl.GetRef())
+	}
+	return refs, byKey, nil
+}
+
 // listStatuses is the statuses a list asks for: status and statuses together.
+// Passing "all" (case-insensitive) means no status filter (matching omitting status).
 func listStatuses(req *corev1.ListChangesetsRequest) []string {
 	var out []string
 	for _, name := range append([]string{req.Status}, req.Statuses...) {
-		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if strings.EqualFold(name, "all") {
+			return nil
+		}
+		if !slices.Contains(out, name) {
 			out = append(out, name)
 		}
 	}
@@ -229,7 +494,7 @@ func (s *ChangesetService) SubmitChangeset(ctx context.Context, req *corev1.Subm
 	if err != nil {
 		return nil, err
 	}
-	if err := enforceAPIKeyWritePathsForPatchset(ctx, subjectID, currentPatchset(cs)); err != nil {
+	if err := enforceAPIKeyWritePathsForPatchsetAt(ctx, s.Repository, subjectID, cs, currentPatchset(cs)); err != nil {
 		return nil, err
 	}
 	if err := s.requireNotFollowerProtected(ctx, cs); err != nil {
@@ -240,24 +505,40 @@ func (s *ChangesetService) SubmitChangeset(ctx context.Context, req *corev1.Subm
 			return nil, status.Error(codes.FailedPrecondition, "changeset has no changes to submit")
 		}
 	}
-	extra, err := s.submitExtras(ctx, cs)
+	overrideChecks, err := authorizeAndNormalizeOverrideChecks(ctx, s.Auth, subjectID, cs.GetAuthoringSlice().GetAccount(), req.GetOverrideChecks())
+	if err != nil {
+		return nil, err
+	}
+	if len(overrideChecks) > 0 {
+		slog.WarnContext(ctx, "admin overrode required checks on submit",
+			"changeset_id", cs.GetId(),
+			"patchset_id", cs.GetCurrentPatchsetId(),
+			"checks", overrideChecks,
+			"actor", subjectID,
+			"reason", strings.TrimSpace(req.GetOverrideReason()),
+		)
+	}
+	extra, err := s.submitExtras(ctx, cs, overrideChecks...)
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	applyAdminCheckOverrides(&extra, overrideChecks)
 	ctx, _ = withCapturedAttribution(ctx, s.Auth, subjectID)
 	emitSubmitted := cs.Status != "pending_publish" && cs.Status != "submitted"
 	expectedPatchset := acceptedExpectedPatchset(cs, req.ExpectedCurrentPatchsetId)
 	var res *corev1.SubmitChangesetResponse
 	if expectedPatchset == "" || expectedPatchset == cs.GetCurrentPatchsetId() {
 		if headCommitID, headErr := s.submitHeadCommitID(ctx, cs); headErr == nil {
-			err = s.checkHotBaseChanges(ctx, cs, headCommitID)
+			if err = s.validateChangesetFileSchemas(ctx, cs, headCommitID); err == nil {
+				err = s.checkHotBaseChanges(ctx, cs, headCommitID)
+			}
 		}
 	}
 	if err == nil {
 		res, err = s.submitPatchset(ctx, cs.Id, expectedPatchset, extra)
 	}
 	if isStaleBase(err) {
-		if mergedRes, mergedErr, applied := s.mergeAndSubmit(ctx, cs, expectedPatchset); applied {
+		if mergedRes, mergedErr, applied := s.mergeAndSubmit(ctx, cs, expectedPatchset, overrideChecks); applied {
 			if mergedErr != nil {
 				return nil, mergedErr
 			}
@@ -273,8 +554,9 @@ func (s *ChangesetService) SubmitChangeset(ctx context.Context, req *corev1.Subm
 		}
 	}
 	if emitSubmitted {
-		s.captureChangesetSubmitted(ctx, cs)
-		notifyChangesetSubmitted(ctx, s.Auth, s.Notifications, cs, subjectID)
+		s.emitChangesetSubmitted(ctx, cs, subjectID)
+	} else {
+		s.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
 	}
 	return res, nil
 }
@@ -288,13 +570,31 @@ func (s *ChangesetService) submitPatchset(ctx context.Context, changesetID, expe
 	})
 }
 
-func (s *ChangesetService) captureChangesetSubmitted(ctx context.Context, cs *corev1.Changeset) {
-	if cs == nil {
+func (c *changesetCore) emitChangesetSubmitted(ctx context.Context, cs *corev1.Changeset, submitterSubjectID string) {
+	if c == nil || cs == nil {
 		return
 	}
-	captureAnalytics(ctx, s.Analytics, analytics.EventChangesetSubmitted, map[string]any{
+	captureAnalytics(ctx, c.Analytics, analytics.EventChangesetSubmitted, map[string]any{
 		analytics.PropChangesetID: cs.Id,
 	})
+	notifyChangesetSubmitted(ctx, c.Auth, c.Notifications, cs, submitterSubjectID)
+	c.closeFixedIssuesOnSubmit(ctx, cs, submitterSubjectID)
+	c.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
+}
+
+// NotifyExternalSubmitted emits landing side effects (analytics, in-app
+// notifications, and issue auto-close) after an external merge path such as a
+// mirrored GitHub pull request transitions a changeset to submitted.
+func (s *ChangesetService) NotifyExternalSubmitted(ctx context.Context, changesetID string) {
+	if s == nil || s.Changesets == nil || strings.TrimSpace(changesetID) == "" {
+		return
+	}
+	cs, err := s.Changesets.Get(ctx, changesetID)
+	if err != nil || cs == nil {
+		return
+	}
+	s.notifyChangesetEntity(ctx, cs, "changeset.updated")
+	s.emitChangesetSubmitted(ctx, cs, "")
 }
 
 // UpdateChangesetInfo changes a changeset's title and description while it is
@@ -315,8 +615,10 @@ func (s *ChangesetService) UpdateChangesetInfo(ctx context.Context, req *corev1.
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyChangesetEntity(ctx, updated, "changeset.updated")
+	s.notifyChangesetSlice(ctx, updated, "changeset.updated", updated.GetId())
 	if slice, sliceErr := s.Slices.Resolve(ctx, updated.GetAuthoringSlice()); sliceErr == nil && slice != nil {
-		s.linkMatchingIntents(ctx, slice.GetId(), updated.GetAuthor(), updated.GetId(), updated.GetTitle(), updated.GetDescription(), updated.GetAffectedPaths())
+		s.syncChangesetIssueLinks(ctx, slice.GetId(), updated)
 		// Keep auto-opened GitHub PR title/body in sync after title or description edits.
 		if s.gitMirrorRunner != nil && s.gitMirrorRunner.Mirrors != nil && updated.GetStatus() == "draft" {
 			if m, mErr := s.gitMirrorRunner.Mirrors.GetGitMirror(ctx, slice.GetId()); mErr == nil && m != nil && m.OpenPullRequests {
@@ -328,6 +630,7 @@ func (s *ChangesetService) UpdateChangesetInfo(ctx context.Context, req *corev1.
 	}
 	storage.PopulateChangesetHandles(updated)
 	s.populateExternalPRs(ctx, updated)
+	s.populateLinkedIssues(ctx, subjectID, updated)
 	if err := s.resolveAuthors(ctx, updated); err != nil {
 		return nil, grpcError(err)
 	}
@@ -348,6 +651,7 @@ func (s *ChangesetService) ApproveChangeset(ctx context.Context, req *corev1.App
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
 	notifyChangesetApproved(ctx, s.Auth, s.Notifications, cs, subjectID)
 	if res != nil && res.Attribution != nil {
 		if err := enrichActorAttributions(ctx, s.Auth, s.Agents, res.Attribution); err != nil {
@@ -372,18 +676,67 @@ func (s *ChangesetService) ReportCheckResult(ctx context.Context, req *corev1.Re
 	}
 	checkName := strings.TrimSpace(req.GetCheckName())
 	patchset := currentPatchset(cs)
-	if normalized, ok := storage.NormalizeCheckStatus(req.GetStatus()); ok && normalized == storage.CheckStatusPass {
+	normalized, normalizedOK := storage.NormalizeCheckStatus(req.GetStatus())
+	if req.GetAdminOverride() {
+		if err := authorizeAccount(ctx, s.Auth, subjectID, slice.GetRef().GetAccount(), authz.ActionAdmin); err != nil {
+			if status.Code(err) == codes.PermissionDenied {
+				return nil, status.Errorf(codes.PermissionDenied, "only an account admin can override check %q", checkName)
+			}
+			return nil, err
+		}
+		slog.WarnContext(ctx, "admin overrode changeset check result",
+			"changeset_id", cs.GetId(),
+			"patchset_id", patchset.GetId(),
+			"check", checkName,
+			"status", req.GetStatus(),
+			"actor", subjectID,
+			"reason", strings.TrimSpace(req.GetOverrideReason()),
+		)
+		// Cancel any open (queued/running) CheckRuns for this check on the
+		// current patchset before recording the override so submitExtras does
+		// not clear the recorded pass while a hung run is still in flight.
+		if normalizedOK && normalized == storage.CheckStatusPass && s.Checks != nil && patchset != nil {
+			if runs, rerr := s.Checks.ListCheckRuns(ctx, cs.GetId(), patchset.GetId()); rerr == nil {
+				summary := "overridden by account admin"
+				if reason := strings.TrimSpace(req.GetOverrideReason()); reason != "" {
+					summary += ": " + reason
+				}
+				for _, run := range runs {
+					if run == nil || strings.TrimSpace(run.GetCheckName()) != checkName {
+						continue
+					}
+					st := strings.ToLower(strings.TrimSpace(run.GetStatus()))
+					if st != "queued" && st != "running" {
+						continue
+					}
+					if _, cerr := s.Checks.UpdateCheckRunStatus(ctx, run.GetId(), "canceled", -1, summary); cerr != nil && !errors.Is(cerr, storage.ErrConflict) {
+						slog.WarnContext(ctx, "failed to cancel in-flight check run on admin override", "run_id", run.GetId(), "check", checkName, "error", cerr)
+					} else if s.dispatcher != nil {
+						s.dispatcher.cancelCheckRun(run)
+					}
+				}
+			}
+		}
+	} else if normalizedOK && normalized == storage.CheckStatusPass {
 		if s.isRequiredCheckOwnedByCIOrAutomation(ctx, cs, slice, patchset, checkName) {
-			return nil, status.Errorf(codes.PermissionDenied, "check %q is gated by CI or automations and cannot be marked passing manually", checkName)
+			return nil, status.Errorf(codes.PermissionDenied, "check %q is gated by CI or automations and cannot be marked passing manually (account admins can override with --override or gs submit --override-check %s)", checkName, checkName)
 		}
 		if s.isRequiredCheck(ctx, cs, slice, patchset, checkName) {
-			isController, _ := isControllerOfSubject(ctx, s.Auth, subjectID, cs.GetAuthor())
+			isController, sameCtrlCS, _ := lookupControllerRelation(ctx, s.Auth, subjectID, cs.GetAuthor())
+			sameCtrlPS := false
+			if patchset != nil {
+				psCtrl, psSame, _ := lookupControllerRelation(ctx, s.Auth, subjectID, patchset.GetAuthor())
+				isController = isController || psCtrl
+				sameCtrlPS = psSame
+			}
 			isAuthor := subjectID == strings.TrimSpace(cs.GetAuthor()) ||
 				isController ||
+				sameCtrlCS ||
+				sameCtrlPS ||
 				hasCollaboratorSubject(cs, subjectID) ||
 				(patchset != nil && subjectID == strings.TrimSpace(patchset.GetAuthor()))
 			if isAuthor && s.hasCIDaemonForSlice(ctx, slice) {
-				return nil, status.Errorf(codes.PermissionDenied, "required check %q is gated by CI or automations and cannot be marked passing manually", checkName)
+				return nil, status.Errorf(codes.PermissionDenied, "required check %q is gated by CI or automations and cannot be marked passing manually (account admins can override with --override or gs submit --override-check %s)", checkName, checkName)
 			}
 		}
 	}
@@ -391,6 +744,7 @@ func (s *ChangesetService) ReportCheckResult(ctx context.Context, req *corev1.Re
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyChangesetSlice(ctx, cs, "check.updated", cs.GetId())
 	return res, nil
 }
 
@@ -515,6 +869,10 @@ func (s *ChangesetService) AbandonChangeset(ctx context.Context, req *corev1.Aba
 	if err := s.Changesets.Abandon(ctx, cs.Id); err != nil {
 		return nil, grpcError(err)
 	}
+	if strings.TrimSpace(cs.GetCurrentPatchsetId()) == "" && len(cs.GetPatchsets()) == 0 {
+		s.unrecordAutomationRunChangeset(ctx, cs.GetAuthoringSlice().GetAccount(), cs.GetId())
+	}
+	s.notifyChangesetSlice(ctx, cs, "changeset.updated", cs.GetId())
 	if s.dispatcher != nil {
 		s.dispatcher.cancelOpenCheckRunsBeforePatchset(ctx, cs.Id, "")
 	}
@@ -528,7 +886,10 @@ func (s *ChangesetService) getAuthorizedChangeset(ctx context.Context, subjectID
 	}
 	s.populateApprovalStatus(ctx, cs)
 	s.populateCIApprovalStatus(ctx, cs)
+	s.populateCheckSummaries(ctx, cs)
+	s.populateReviewSummaries(ctx, cs)
 	s.populateExternalPRs(ctx, cs)
+	s.populateLinkedIssues(ctx, subjectID, cs)
 	if err := s.resolveAuthors(ctx, cs); err != nil {
 		return nil, grpcError(err)
 	}
@@ -536,8 +897,15 @@ func (s *ChangesetService) getAuthorizedChangeset(ctx context.Context, subjectID
 }
 
 func (s *ChangesetService) populateExternalPRs(ctx context.Context, changesets ...*corev1.Changeset) {
-	if s == nil || s.gitMirrorRunner == nil || s.gitMirrorRunner.Mirrors == nil || len(changesets) == 0 {
+	if s == nil || len(changesets) == 0 {
 		return
+	}
+	applyExternalPRs(changesets, s.fetchExternalPRs(ctx, changesets...))
+}
+
+func (s *ChangesetService) fetchExternalPRs(ctx context.Context, changesets ...*corev1.Changeset) map[string]*corev1.ExternalPullRequest {
+	if s == nil || s.gitMirrorRunner == nil || s.gitMirrorRunner.Mirrors == nil || len(changesets) == 0 {
+		return nil
 	}
 	ids := make([]string, 0, len(changesets))
 	for _, cs := range changesets {
@@ -546,13 +914,14 @@ func (s *ChangesetService) populateExternalPRs(ctx context.Context, changesets .
 		}
 	}
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	tasks, err := s.gitMirrorRunner.Mirrors.GetChangesetMirrorsByChangesets(ctx, ids)
 	if err != nil || len(tasks) == 0 {
-		return
+		return nil
 	}
 	mirrorBranchBySlice := map[string]string{}
+	out := make(map[string]*corev1.ExternalPullRequest, len(tasks))
 	for _, cs := range changesets {
 		if cs == nil {
 			continue
@@ -570,13 +939,28 @@ func (s *ChangesetService) populateExternalPRs(ctx context.Context, changesets .
 			}
 			mirrorBranchBySlice[task.SliceID] = baseBranch
 		}
-		cs.ExternalPr = &corev1.ExternalPullRequest{
+		out[cs.GetId()] = &corev1.ExternalPullRequest{
 			Number:         int32(task.PRNumber),
 			Url:            task.PRURL,
 			State:          task.PRState,
 			HeadRef:        task.Ref,
 			BaseBranch:     baseBranch,
 			MergeCommitSha: task.PRMergeCommitSHA,
+		}
+	}
+	return out
+}
+
+func applyExternalPRs(changesets []*corev1.Changeset, prs map[string]*corev1.ExternalPullRequest) {
+	if len(prs) == 0 {
+		return
+	}
+	for _, cs := range changesets {
+		if cs == nil {
+			continue
+		}
+		if pr, ok := prs[cs.GetId()]; ok {
+			cs.ExternalPr = pr
 		}
 	}
 }

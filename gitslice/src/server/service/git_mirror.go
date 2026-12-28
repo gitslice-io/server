@@ -3,12 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"gitslice.io/gitslice/core/paths"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/gitcompat"
 	"gitslice.io/gitslice/server/gitmirror"
@@ -96,8 +99,35 @@ func (s *SliceService) mirrorRunner() *gitmirror.Runner {
 	return s.gitMirrorRunner
 }
 
+// Send an invalidation, never remote errors, repository URLs or credentials.
+func (s *SliceService) notifyMirrorInbox(ctx context.Context, account string) {
+	if s.watch == nil || s.Auth == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	members, err := s.Auth.ListAccountMembers(ctx, account)
+	if err != nil {
+		return
+	}
+	for _, m := range members {
+		if m.Role == "owner" || m.Role == "admin" {
+			s.watch.NotifyNotificationKind(ctx, m.SubjectID, "", "notification.updated")
+		}
+	}
+}
+
+func (s *SliceService) notifySliceMirrorUpdated(ctx context.Context, slice *corev1.Slice) {
+	if s == nil || s.watch == nil || slice == nil || slice.GetRef() == nil {
+		return
+	}
+	s.watch.NotifySlice(ctx, slice.GetRef().GetAccount(), slice.GetRef().GetSlice(), "mirror.updated", slice.GetId())
+	s.notifyMirrorInbox(ctx, slice.GetRef().GetAccount())
+}
+
 func gitMirrorProto(mirror *storage.GitMirror, slice *corev1.Slice) *corev1.SliceGitMirror {
 	mode := mirror.EffectiveMode()
+	alertReason := gitmirror.PushAlertReason(mirror.LastError, mirror.Failures)
 	out := &corev1.SliceGitMirror{
 		Slice:                  &corev1.SliceRef{Account: slice.GetRef().GetAccount(), Slice: slice.GetRef().GetSlice()},
 		Url:                    mirror.URL,
@@ -118,6 +148,9 @@ func gitMirrorProto(mirror *storage.GitMirror, slice *corev1.Slice) *corev1.Slic
 		LastPushedCommit:       mirror.LastPushedCommit,
 		LastPushedNativeCommit: mirror.LastPushedNative,
 		LastError:              mirror.LastError,
+		Diverged:               !mirror.IsFollow() && strings.Contains(mirror.LastError, gitmirror.ErrDiverged.Error()),
+		Paused:                 mirror.Paused,
+		AlertDismissed:         !mirror.IsFollow() && alertReason != "" && mirror.AlertDismissedReason == alertReason,
 		Failures:               int32(mirror.Failures),
 		CreatedBy:              mirror.CreatedBy,
 		UpdatedAt:              formatTime(mirror.UpdatedAt),
@@ -213,8 +246,10 @@ func (s *SliceService) SetSliceGitMirror(ctx context.Context, req *corev1.SetSli
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	var subdir string
 	if mode == storage.GitMirrorModeFollow {
-		subdir, subErr := gitcompat.MirrorSubdir(slice)
+		var subErr error
+		subdir, subErr = gitcompat.MirrorSubdir(slice)
 		if subErr != nil || subdir == "" {
 			return nil, status.Error(codes.InvalidArgument, "follow mode requires a slice with a single root folder")
 		}
@@ -259,6 +294,14 @@ func (s *SliceService) SetSliceGitMirror(ctx context.Context, req *corev1.SetSli
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 	}
+	var seedCommit, seedNative string
+	if mode == storage.GitMirrorModeFollow {
+		var existing *storage.GitMirror
+		if m, getErr := runner.Mirrors.GetGitMirror(ctx, slice.GetId()); getErr == nil {
+			existing = m
+		}
+		seedCommit, seedNative = s.seedFollowCommitFromImport(ctx, slice, subdir, target, branch, existing)
+	}
 	mirror, err := runner.Mirrors.PutGitMirror(ctx, storage.GitMirror{
 		SliceID:             slice.GetId(),
 		URL:                 target,
@@ -274,10 +317,13 @@ func (s *SliceService) SetSliceGitMirror(ctx context.Context, req *corev1.SetSli
 		PRIdentity:          prIdentity,
 		RequireUserIdentity: requireUserIdentity,
 		CreatedBy:           subjectID,
+		LastPushedCommit:    seedCommit,
+		LastPushedNative:    seedNative,
 	})
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifySliceMirrorUpdated(ctx, slice)
 	runner.Notify()
 	s.syncSliceManifest(ctx, subjectID, slice, "Update slice manifest mirror for "+slice.GetRef().GetAccount()+":"+slice.GetRef().GetSlice())
 	out := gitMirrorProto(mirror, slice)
@@ -298,6 +344,7 @@ func (s *SliceService) DeleteSliceGitMirror(ctx context.Context, req *corev1.Del
 	if err := runner.Mirrors.DeleteGitMirror(ctx, slice.GetId()); err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifySliceMirrorUpdated(ctx, slice)
 	s.syncSliceManifest(ctx, subjectID, slice, "Remove Git mirror from slice manifest for "+slice.GetRef().GetAccount()+":"+slice.GetRef().GetSlice())
 	return &corev1.Empty{}, nil
 }
@@ -308,10 +355,14 @@ func (s *SliceService) PushSliceGitMirror(ctx context.Context, req *corev1.PushS
 	if err != nil {
 		return nil, err
 	}
-	if _, err := runner.Mirrors.GetGitMirror(ctx, slice.GetId()); errors.Is(err, storage.ErrNotFound) {
+	existing, err := runner.Mirrors.GetGitMirror(ctx, slice.GetId())
+	if errors.Is(err, storage.ErrNotFound) {
 		return nil, status.Error(codes.NotFound, "this slice has no Git mirror")
 	} else if err != nil {
 		return nil, grpcError(err)
+	}
+	if existing.Paused {
+		return nil, status.Error(codes.FailedPrecondition, "this Git mirror is paused; resume it before syncing")
 	}
 	if err := runner.Mirrors.MarkGitMirrorsPending(ctx, []string{slice.GetId()}, true); err != nil {
 		return nil, grpcError(err)
@@ -319,10 +370,73 @@ func (s *SliceService) PushSliceGitMirror(ctx context.Context, req *corev1.PushS
 	if err := runner.Mirrors.ResetPendingChangesetMirrors(ctx, slice.GetId()); err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifySliceMirrorUpdated(ctx, slice)
 	runner.Notify()
 	mirror, err := runner.Mirrors.GetGitMirror(ctx, slice.GetId())
 	if err != nil {
 		return nil, grpcError(err)
+	}
+	out := gitMirrorProto(mirror, slice)
+	if csStore, ok := runner.Mirrors.(storage.GitMirrorChangesetStore); ok {
+		if tasks, listErr := csStore.ListChangesetMirrors(ctx, slice.GetId()); listErr == nil && len(tasks) > 0 {
+			out.ChangesetMirrors = gitMirrorChangesetStatusesProto(tasks, 10)
+		}
+	}
+	return out, nil
+}
+
+// SetSliceGitMirrorPaused pauses or resumes automatic mirroring without
+// removing the mirror configuration.
+func (s *SliceService) SetSliceGitMirrorPaused(ctx context.Context, req *corev1.SetSliceGitMirrorPausedRequest) (*corev1.SliceGitMirror, error) {
+	_, slice, runner, err := s.gitMirrorSlice(ctx, req.GetSlice(), false)
+	if err != nil {
+		return nil, err
+	}
+	mirror, err := runner.Mirrors.SetGitMirrorPaused(ctx, slice.GetId(), req.GetPaused())
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "this slice has no Git mirror")
+	}
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	if !req.GetPaused() {
+		if err := runner.Mirrors.ResetPendingChangesetMirrors(ctx, slice.GetId()); err != nil {
+			return nil, grpcError(err)
+		}
+		runner.Notify()
+	}
+	s.notifySliceMirrorUpdated(ctx, slice)
+	out := gitMirrorProto(mirror, slice)
+	if csStore, ok := runner.Mirrors.(storage.GitMirrorChangesetStore); ok {
+		if tasks, listErr := csStore.ListChangesetMirrors(ctx, slice.GetId()); listErr == nil && len(tasks) > 0 {
+			out.ChangesetMirrors = gitMirrorChangesetStatusesProto(tasks, 10)
+		}
+	}
+	return out, nil
+}
+
+// DismissSliceGitMirrorAlert hides the current mirror failure category from
+// inbox alerts until recovery, manual retry, or a different failure category.
+func (s *SliceService) DismissSliceGitMirrorAlert(ctx context.Context, req *corev1.DismissSliceGitMirrorAlertRequest) (*corev1.SliceGitMirror, error) {
+	_, slice, runner, err := s.gitMirrorSlice(ctx, req.GetSlice(), true)
+	if err != nil {
+		return nil, err
+	}
+	mirror, err := runner.Mirrors.GetGitMirror(ctx, slice.GetId())
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, status.Error(codes.NotFound, "this slice has no Git mirror")
+	}
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	if !mirror.IsFollow() {
+		if reason := gitmirror.PushAlertReason(mirror.LastError, mirror.Failures); reason != "" {
+			mirror, err = runner.Mirrors.DismissGitMirrorAlert(ctx, slice.GetId(), reason)
+			if err != nil {
+				return nil, grpcError(err)
+			}
+			s.notifySliceMirrorUpdated(ctx, slice)
+		}
 	}
 	out := gitMirrorProto(mirror, slice)
 	if csStore, ok := runner.Mirrors.(storage.GitMirrorChangesetStore); ok {
@@ -372,6 +486,147 @@ func gitMirrorChangesetStatusesProto(tasks []storage.GitMirrorChangesetTask, lim
 			item.NextAttemptAt = formatTime(task.NextAttemptAt)
 		}
 		out = append(out, item)
+	}
+	return out
+}
+
+// seedFollowCommitFromImport looks up the latest imported Git commit touching
+// the slice's root folder so a newly configured follow mirror continues
+// incrementally from where `gs import` left off instead of squashing history
+// into a SnapshotOnly commit.
+func (s *SliceService) seedFollowCommitFromImport(
+	ctx context.Context,
+	slice *corev1.Slice,
+	subdir, targetURL, branch string,
+	existing *storage.GitMirror,
+) (gitSHA, nativeCommitID string) {
+	if s.Repository == nil || slice == nil || strings.TrimSpace(subdir) == "" {
+		return "", ""
+	}
+	repointed := existing != nil && (existing.URL != targetURL || existing.Branch != branch)
+	if existing != nil && !repointed && strings.TrimSpace(existing.LastPushedCommit) != "" {
+		return "", ""
+	}
+	mountPath, err := paths.Canonical("/" + subdir)
+	if err != nil {
+		return "", ""
+	}
+	targetRef, err := storage.ResolveSliceDefaultTargetRef(ctx, s.Auth, slice)
+	if err != nil || strings.TrimSpace(targetRef) == "" {
+		targetRef = storage.DefaultTargetRef
+	}
+
+	if page, err := s.Repository.ListCommitPageByPathPrefixes(ctx, targetRef, []string{mountPath}, 10, ""); err == nil && page != nil && len(page.Commits) > 0 {
+		ids := make([]string, 0, len(page.Commits))
+		for _, c := range page.Commits {
+			if c != nil && c.GetId() != "" {
+				ids = append(ids, c.GetId())
+			}
+		}
+		var imports map[string]storage.GitImportedCommitRecord
+		if len(ids) > 0 {
+			imports, _ = s.Repository.GitImportsForCommits(ctx, ids)
+		}
+		for _, c := range page.Commits {
+			if c == nil || c.GetId() == "" {
+				continue
+			}
+			rec, ok := imports[c.GetId()]
+			sha := strings.TrimSpace(rec.GitCommitID)
+			if !ok || sha == "" {
+				sha = strings.TrimSpace(c.GetGitImport().GetGitCommitId())
+			}
+			if sha == "" {
+				continue
+			}
+			var importSource string
+			if rec.ImportID != "" {
+				if imp, impErr := s.Repository.GetGitImportByID(ctx, rec.ImportID); impErr == nil && imp != nil {
+					importSource = imp.Source
+				}
+			}
+			if !followSeedSourceCompatible(importSource, targetURL, repointed) {
+				continue
+			}
+			return sha, c.GetId()
+		}
+	}
+
+	for _, candidateURL := range mirrorSourceCandidates(targetURL) {
+		for _, importMode := range []string{"deep", "shallow"} {
+			imp, err := s.Repository.GetGitImport(ctx, candidateURL, mountPath, slice.GetId(), targetRef, importMode)
+			if err != nil || imp == nil {
+				continue
+			}
+			if sha := strings.TrimSpace(imp.LastGitCommitID); sha != "" {
+				return sha, strings.TrimSpace(imp.FinalNativeCommitID)
+			}
+		}
+	}
+	return "", ""
+}
+
+func normalizeMirrorGitURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return strings.TrimSuffix(strings.TrimRight(s, "/"), ".git")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func isHTTPGitURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != ""
+}
+
+func followSeedSourceCompatible(importSource, targetURL string, repointed bool) bool {
+	normImport := normalizeMirrorGitURL(importSource)
+	normTarget := normalizeMirrorGitURL(targetURL)
+	if normImport != "" && normImport == normTarget {
+		return true
+	}
+	if repointed {
+		return false
+	}
+	if isHTTPGitURL(importSource) && isHTTPGitURL(targetURL) {
+		return false
+	}
+	return true
+}
+
+func mirrorSourceCandidates(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	add(trimmed)
+	noSlash := strings.TrimRight(trimmed, "/")
+	add(noSlash)
+	if strings.HasSuffix(noSlash, ".git") {
+		add(strings.TrimSuffix(noSlash, ".git"))
+	} else {
+		add(noSlash + ".git")
 	}
 	return out
 }

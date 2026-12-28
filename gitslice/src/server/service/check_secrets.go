@@ -38,7 +38,7 @@ func (d *checkDispatcher) dispatchAllowedPatchsetChecks(ctx context.Context, cs 
 	mergeEval, _ := evaluateMergedPatchsetRules(ctx, d.Repository, d.ObjectStore, cs, patchset)
 	latestByName := map[string]*corev1.CheckRun{}
 	for _, run := range existing {
-		if run == nil || run.GetAutomationRunId() == "" {
+		if run == nil || run.GetIsPreview() || run.GetAutomationRunId() == "" {
 			continue
 		}
 		prev := latestByName[run.GetCheckName()]
@@ -133,15 +133,15 @@ func (d *checkDispatcher) secretsForChecks(ctx context.Context, account string, 
 }
 
 // patchsetApprovedForGitsliceSecrets reports whether CI checks running for
-// patchset may receive folder/account secrets. Unapproved draft edits under
-// .gitslice/ could alter checks.yaml to exfiltrate secrets, so secrets are
-// withheld unless patchset.Author is an account admin, an account admin
-// explicitly allowed secrets for this patchset, or an account admin approved
-// this specific patchset. For all other edits, secrets are passed when the
-// patchset author has ActionUseSecrets on the slice (writer+), a member with
-// ActionUseSecrets explicitly allowed secrets for this patchset, or a member
-// with ActionUseSecrets has approved the patchset (so contributors run
-// secretless CI until allowed by a writer).
+// patchset may receive folder/account secrets. Unapproved draft edits touching
+// sensitive CI/build paths (.gitslice/, Dockerfile, ops/ci/) could exfiltrate
+// secrets, so secrets are withheld unless patchset.Author is an account admin
+// or an account admin explicitly allowed secrets for this patchset via
+// AllowPatchsetSecrets. For all other edits, secrets are passed when the
+// patchset author has ActionUseSecrets on the slice (writer+) or a member with
+// ActionUseSecrets explicitly allowed secrets for this patchset (so
+// contributors run secretless CI until allowed). Code review approvals
+// (ApproveChangeset) do not implicitly unlock CI secrets.
 func (d *checkDispatcher) patchsetApprovedForGitsliceSecrets(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset) bool {
 	if slice == nil || slice.GetRef() == nil || patchset == nil {
 		return false
@@ -155,24 +155,24 @@ func (d *checkDispatcher) patchsetApprovedForGitsliceSecrets(ctx context.Context
 	if err != nil {
 		return false
 	}
-	touched, err := patchsetTouchedGitslicePathAt(ctx, repo, headCommitID, patchset)
+	touched, err := patchsetTouchedSensitiveCIPathAt(ctx, repo, headCommitID, patchset)
 	if err != nil {
 		return false
 	}
-	touchedGitslice := touched != ""
+	touchedSensitive := touched != ""
 	patchsetAuthor := strings.TrimSpace(patchset.GetAuthor())
 	if patchsetAuthor == "" && cs != nil {
 		patchsetAuthor = strings.TrimSpace(cs.GetAuthor())
 	}
 	allows := func(subjectID string) bool {
-		if !touchedGitslice {
+		if !touchedSensitive {
 			return authz.New(d.Auth).AuthorizeAllowArchived(ctx, subjectID, slice, authz.ActionUseSecrets) == nil
 		}
 		ok, err := canAuthorizeAccount(ctx, d.Auth, subjectID, account, authz.ActionAdmin)
 		return err == nil && ok
 	}
 	if d == nil || d.Auth == nil {
-		return !touchedGitslice
+		return !touchedSensitive
 	}
 	if patchsetAuthor != "" && allows(patchsetAuthor) {
 		return true
@@ -180,6 +180,49 @@ func (d *checkDispatcher) patchsetApprovedForGitsliceSecrets(ctx context.Context
 	if d.Checks != nil && cs != nil {
 		if allowance, err := d.Checks.GetPatchsetSecretAllowance(ctx, cs.GetId(), patchset.GetId()); err == nil {
 			if subjectID := strings.TrimSpace(allowance.AllowedBySubjectID); subjectID != "" && allows(subjectID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// patchsetApprovedForSensitiveCIConfig reports whether an account admin/owner
+// has authorized sensitive CI configuration changes on patchset (as the
+// patchset author, via AllowPatchsetSecrets, via ApprovePatchsetCI, or via an
+// independent patchset approval). Always fails closed when auth or slice
+// context is unavailable, and never accepts slice-only admins or writers.
+func (d *checkDispatcher) patchsetApprovedForSensitiveCIConfig(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset) bool {
+	if d == nil || d.Auth == nil || slice == nil || slice.GetRef() == nil || patchset == nil {
+		return false
+	}
+	account := strings.TrimSpace(slice.GetRef().GetAccount())
+	if account == "" {
+		return false
+	}
+	isAccountAdmin := func(subjectID string) bool {
+		subjectID = strings.TrimSpace(subjectID)
+		if subjectID == "" {
+			return false
+		}
+		ok, err := canAuthorizeAccount(ctx, d.Auth, subjectID, account, authz.ActionAdmin)
+		return err == nil && ok
+	}
+	patchsetAuthor := strings.TrimSpace(patchset.GetAuthor())
+	if patchsetAuthor == "" && cs != nil {
+		patchsetAuthor = strings.TrimSpace(cs.GetAuthor())
+	}
+	if patchsetAuthor != "" && isAccountAdmin(patchsetAuthor) {
+		return true
+	}
+	if d.Checks != nil && cs != nil {
+		if allowance, err := d.Checks.GetPatchsetSecretAllowance(ctx, cs.GetId(), patchset.GetId()); err == nil {
+			if isAccountAdmin(allowance.AllowedBySubjectID) {
+				return true
+			}
+		}
+		if allowance, err := d.Checks.GetPatchsetCIAllowance(ctx, cs.GetId(), patchset.GetId()); err == nil {
+			if isAccountAdmin(allowance.AllowedBySubjectID) {
 				return true
 			}
 		}
@@ -196,7 +239,7 @@ func (d *checkDispatcher) patchsetApprovedForGitsliceSecrets(ctx context.Context
 		if subjectID == "" || subjectID == patchsetAuthor || (patchsetAuthor == "" && subjectID == strings.TrimSpace(cs.GetAuthor())) {
 			continue
 		}
-		if allows(subjectID) {
+		if isAccountAdmin(subjectID) {
 			return true
 		}
 	}

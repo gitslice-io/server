@@ -12,6 +12,9 @@ import (
 
 	"gitslice.io/gitslice/contracts/agentconfig"
 	"gitslice.io/gitslice/contracts/automationspec"
+	"gitslice.io/gitslice/contracts/cachecfg"
+	"gitslice.io/gitslice/contracts/fileschema"
+	"gitslice.io/gitslice/contracts/gitslicecfg"
 	"gitslice.io/gitslice/contracts/hooks"
 	"gitslice.io/gitslice/contracts/mergerules"
 	"gitslice.io/gitslice/contracts/owners"
@@ -54,16 +57,12 @@ type Options struct {
 // SupportedConfigNames returns the supported file names inside a .gitslice/ directory.
 func SupportedConfigNames() []string {
 	return []string{
-		"agent.yaml",
-		"automations.yaml",
-		"hooks.yaml",
-		"owners.yaml",
-		"merge.yaml",
+		"config.yaml",
 		"slices/<slice>.yaml",
 	}
 }
 
-// KindFromPath detects the ConfigKind of a .gitslice/<name> path.
+// KindFromPath detects the ConfigKind of a supported .gitslice/ config path.
 func KindFromPath(p string) (configv1.ConfigKind, bool) {
 	cleaned := cleanSlashPath(p)
 	if cleaned == "" || cleaned == "." || cleaned == "/" {
@@ -72,32 +71,29 @@ func KindFromPath(p string) (configv1.ConfigKind, bool) {
 	if slicemanifest.IsManifestPath(cleaned) {
 		return configv1.ConfigKind_CONFIG_KIND_SLICE, true
 	}
+	if gitslicecfg.IsAutomationSplitPath(cleaned) || gitslicecfg.IsWorkflowPath(cleaned) {
+		return configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true
+	}
 	if path.Base(path.Dir(cleaned)) != ".gitslice" {
 		return configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false
 	}
-	switch path.Base(cleaned) {
-	case "agent.yaml":
-		return configv1.ConfigKind_CONFIG_KIND_AGENT, true
-	case "automations.yaml":
-		return configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS, true
-	case "hooks.yaml":
-		return configv1.ConfigKind_CONFIG_KIND_HOOKS, true
-	case "owners.yaml":
-		return configv1.ConfigKind_CONFIG_KIND_OWNERS, true
-	case "merge.yaml":
-		return configv1.ConfigKind_CONFIG_KIND_MERGE, true
-	default:
-		return configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false
+	if path.Base(cleaned) == "config.yaml" {
+		return configv1.ConfigKind_CONFIG_KIND_CONFIG, true
 	}
+	return configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED, false
 }
 
 // KindName returns the short lowercase name for a ConfigKind.
 func KindName(k configv1.ConfigKind) string {
 	switch k {
+	case configv1.ConfigKind_CONFIG_KIND_CONFIG:
+		return "config"
 	case configv1.ConfigKind_CONFIG_KIND_AGENT:
 		return "agent"
 	case configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS:
 		return "automations"
+	case configv1.ConfigKind_CONFIG_KIND_CACHE:
+		return "cache"
 	case configv1.ConfigKind_CONFIG_KIND_HOOKS:
 		return "hooks"
 	case configv1.ConfigKind_CONFIG_KIND_OWNERS:
@@ -114,7 +110,7 @@ func KindName(k configv1.ConfigKind) string {
 // ValidateFile validates a single configuration file. If kind is
 // CONFIG_KIND_UNSPECIFIED, the kind is auto-detected from path.
 func ValidateFile(p string, kind configv1.ConfigKind, data []byte, opts Options) *configv1.FileValidationResult {
-	return validateFileInternal(p, kind, data, opts)
+	return validateFileInternalWithBase(p, kind, data, opts, nil)
 }
 
 // ValidateRequest validates all files in a ValidateConfigRequest.
@@ -141,9 +137,70 @@ func ValidateFiles(files []*configv1.ConfigFileInput, opts Options) *configv1.Va
 		return ordered[i].GetPath() < ordered[j].GetPath()
 	})
 
-	results := make([]*configv1.FileValidationResult, 0, len(ordered))
+	// Pre-extract defaults and services from each folder's .gitslice/config.yaml
+	// so sibling .gitslice/automations/*.yaml split files can reference shared
+	// services and inherit folder-level defaults.
+	baseByFolder := map[string]*automationspec.File{}
 	for _, input := range ordered {
-		res := validateFileInternal(input.GetPath(), input.GetKind(), input.GetContent(), opts)
+		kind := input.GetKind()
+		if kind == configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED {
+			if detected, ok := KindFromPath(input.GetPath()); ok {
+				kind = detected
+			}
+		}
+		if kind != configv1.ConfigKind_CONFIG_KIND_CONFIG {
+			continue
+		}
+		if parsed, _, present, perr := automationspec.ParseConfigPartial(input.GetContent()); perr == nil && present && parsed != nil {
+			baseByFolder[gitsliceFolderKey(input.GetPath())] = parsed
+		}
+	}
+
+	results := make([]*configv1.FileValidationResult, 0, len(ordered))
+	// Track automation/workflow IDs per folder across config.yaml,
+	// automations/*.yaml, and workflows/*.yaml to catch cross-file duplicates.
+	folderDefs := map[string]map[string]string{}
+	sev := effectiveSeverity(opts.Severity)
+	for _, input := range ordered {
+		folderKey := gitsliceFolderKey(input.GetPath())
+		res := validateFileInternalWithBase(input.GetPath(), input.GetKind(), input.GetContent(), opts, baseByFolder[folderKey])
+		var localNames []string
+		switch res.GetKind() {
+		case configv1.ConfigKind_CONFIG_KIND_CONFIG:
+			for _, e := range res.GetEntries() {
+				if name, ok := strings.CutPrefix(e, "check:"); ok {
+					localNames = append(localNames, name)
+				} else if name, ok := strings.CutPrefix(e, "automation:"); ok {
+					localNames = append(localNames, name)
+				}
+			}
+		case configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS:
+			localNames = append(localNames, res.GetEntries()...)
+		}
+		if len(localNames) > 0 {
+			defs := folderDefs[folderKey]
+			if defs == nil {
+				defs = map[string]string{}
+				folderDefs[folderKey] = defs
+			}
+			for _, name := range localNames {
+				if prevPath, dup := defs[name]; dup {
+					res.Issues = append(res.Issues, &configv1.ValidationIssue{
+						Path:     input.GetPath(),
+						Kind:     res.GetKind(),
+						Entry:    name,
+						Code:     CodeSchemaError,
+						Severity: sev,
+						Message:  fmt.Sprintf("automation %s: duplicate definition in %s and %s; disabled until resolved", name, prevPath, input.GetPath()),
+					})
+					if sev == configv1.ValidationSeverity_VALIDATION_SEVERITY_ERROR {
+						res.Valid = false
+					}
+				} else {
+					defs[name] = input.GetPath()
+				}
+			}
+		}
 		results = append(results, res)
 	}
 
@@ -164,6 +221,14 @@ func ValidateFiles(files []*configv1.ConfigFileInput, opts Options) *configv1.Va
 	}
 	resp.Valid = resp.ErrorCount == 0
 	return resp
+}
+
+func gitsliceFolderKey(p string) string {
+	cleaned := cleanSlashPath(p)
+	if gitslicecfg.IsAutomationSplitPath(cleaned) || gitslicecfg.IsWorkflowPath(cleaned) {
+		return folderFromConfigPath(path.Dir(cleaned))
+	}
+	return folderFromConfigPath(cleaned)
 }
 
 // DetectStandaloneTemplate reports whether p and data look like a standalone
@@ -193,7 +258,7 @@ func DetectStandaloneTemplate(p string, data []byte) bool {
 	if _, hasAction := top["action"]; !hasAction {
 		return false
 	}
-	for _, nonTemplate := range []string{"automations", "checks", "hooks", "owners", "rules"} {
+	for _, nonTemplate := range []string{"automations", "checks", "hooks", "mounts", "owners", "rules", "merge", "cache", "agent", "schemas"} {
 		if _, exists := top[nonTemplate]; exists {
 			return false
 		}
@@ -216,14 +281,19 @@ func ValidateTemplateFile(p string, data []byte, opts Options) *configv1.FileVal
 	}
 	tmpl, err := automationspec.ParseTemplate(data)
 	if err != nil {
+		msg := err.Error()
+		code := classifyErrorCode(msg)
+		if code == CodeUnknownField {
+			msg = annotateUnknownFieldMessage(msg)
+		}
 		res.Issues = append(res.Issues, &configv1.ValidationIssue{
 			Path:     p,
 			Kind:     configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS,
 			Entry:    name,
-			Code:     classifyErrorCode(err.Error()),
+			Code:     code,
 			Severity: sev,
-			Message:  err.Error(),
-			Line:     extractLine(err.Error()),
+			Message:  msg,
+			Line:     extractLine(msg),
 		})
 		if sev == configv1.ValidationSeverity_VALIDATION_SEVERITY_ERROR {
 			res.Valid = false
@@ -271,7 +341,7 @@ func checkBashCacheWarnings(p string, kind configv1.ConfigKind, entry string, au
 	}
 }
 
-func validateFileInternal(p string, kind configv1.ConfigKind, data []byte, opts Options) *configv1.FileValidationResult {
+func validateFileInternalWithBase(p string, kind configv1.ConfigKind, data []byte, opts Options, base *automationspec.File) *configv1.FileValidationResult {
 	sev := effectiveSeverity(opts.Severity)
 	if kind == configv1.ConfigKind_CONFIG_KIND_UNSPECIFIED {
 		if detected, ok := KindFromPath(p); ok {
@@ -288,11 +358,15 @@ func validateFileInternal(p string, kind configv1.ConfigKind, data []byte, opts 
 	}
 
 	addIssue := func(entry, msg string) {
+		code := classifyErrorCode(msg)
+		if code == CodeUnknownField {
+			msg = annotateUnknownFieldMessage(msg)
+		}
 		issue := &configv1.ValidationIssue{
 			Path:     p,
 			Kind:     kind,
 			Entry:    entry,
-			Code:     classifyErrorCode(msg),
+			Code:     code,
 			Severity: sev,
 			Message:  msg,
 			Line:     extractLine(msg),
@@ -304,8 +378,180 @@ func validateFileInternal(p string, kind configv1.ConfigKind, data []byte, opts 
 	}
 
 	switch kind {
+	case configv1.ConfigKind_CONFIG_KIND_CONFIG:
+		env, err := gitslicecfg.ParseUnifiedEnvelope(data)
+		if err != nil {
+			addIssue("", err.Error())
+			return res
+		}
+		folder := folderFromConfigPath(p)
+		cfgProto := &configv1.ConfigFile{
+			Version: 1,
+			Dir:     folder,
+		}
+		var entries []string
+
+		if env.Owners != nil {
+			parsed, perr := owners.ParseUnifiedNode(folder, env.Owners)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionOwners, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Owners = OwnersSectionToProto(parsed)
+				if len(parsed.Rules) == 0 {
+					entries = append(entries, "owners")
+				} else {
+					for _, rule := range parsed.Rules {
+						entries = append(entries, "owners:"+strings.Join(rule.Paths, ", "))
+					}
+				}
+			}
+		}
+
+		if env.Merge != nil {
+			parsed, perr := mergerules.ParseUnifiedNode(folder, env.Merge)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionMerge, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Merge = MergeSectionToProto(parsed)
+				if parsed.MergeOnSubmit != nil {
+					entries = append(entries, fmt.Sprintf("merge:merge_on_submit=%t", *parsed.MergeOnSubmit))
+				}
+				for _, rule := range parsed.Rules {
+					entries = append(entries, "merge:"+strings.Join(rule.Paths, ", "))
+				}
+			}
+		}
+
+		if env.Cache != nil {
+			parsed, perr := cachecfg.ParseUnifiedNode(folder, env.Cache)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionCache, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Cache = CacheSectionToProto(parsed)
+				for _, m := range parsed.Mounts {
+					entries = append(entries, "cache:"+m.Name)
+				}
+			}
+		}
+
+		if env.Hooks != nil {
+			parsed, perr := hooks.ParseUnifiedNode(folder, env.Hooks)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionHooks, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Hooks = HooksToProto(parsed).GetHooks()
+				for _, h := range parsed.Hooks {
+					entries = append(entries, "hook:"+h.Name)
+				}
+			}
+		}
+
+		if env.Agent != nil {
+			parsed, perr := agentconfig.ParseUnifiedNode(folder, env.Agent)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionAgent, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Agent = AgentSectionToProto(parsed)
+				for _, g := range parsed.Guides {
+					entries = append(entries, "agent:guide:"+g)
+				}
+				for _, v := range parsed.Verify {
+					label := v.Name
+					if label == "" {
+						label = v.Run
+					}
+					entries = append(entries, "agent:verify:"+label)
+				}
+				for _, s := range parsed.Skills {
+					entries = append(entries, "agent:skill:"+s)
+				}
+				for _, h := range parsed.Harnesses {
+					entries = append(entries, "agent:harness:"+h)
+				}
+				if parsed.MCP != nil {
+					entries = append(entries, "agent:mcp")
+				}
+			}
+		}
+
+		if env.Schemas != nil {
+			parsed, perr := fileschema.ParseUnifiedNode(env.Schemas)
+			if perr != nil {
+				addIssue(gitslicecfg.SectionSchemas, perr.Error())
+			} else if parsed != nil {
+				cfgProto.Schemas = SchemasSectionToProto(parsed)
+				for _, rule := range parsed.Rules {
+					entries = append(entries, "schema:"+strings.Join(rule.Paths, ", "))
+				}
+			}
+		}
+
+		parsedAuto, checkNames, probs, autoPresent, autoErr := automationspec.ParseUnifiedSectionsSplit(
+			env.Defaults, env.Services, env.Checks, env.Automations,
+		)
+		if autoErr != nil {
+			addIssue(gitslicecfg.SectionAutomations, autoErr.Error())
+		} else if autoPresent {
+			for _, prob := range probs {
+				addIssue(prob.Name, prob.Message)
+			}
+			if parsedAuto != nil {
+				cfgProto.Defaults = automationDefaultsToProto(parsedAuto.Defaults)
+				cfgProto.Services = servicesToProto(parsedAuto.Services)
+				var sortedChecks, sortedAutos []string
+				for name := range parsedAuto.Automations {
+					if checkNames[name] {
+						sortedChecks = append(sortedChecks, name)
+					} else {
+						sortedAutos = append(sortedAutos, name)
+					}
+				}
+				sort.Strings(sortedChecks)
+				sort.Strings(sortedAutos)
+				if len(sortedChecks) > 0 {
+					cfgProto.Checks = make(map[string]*configv1.Automation, len(sortedChecks))
+					for _, name := range sortedChecks {
+						auto := parsedAuto.Automations[name]
+						checkBashCacheWarnings(p, kind, name, auto, res)
+						entries = append(entries, "check:"+name)
+						cfgProto.Checks[name] = automationToProto(auto)
+					}
+				}
+				if len(sortedAutos) > 0 {
+					cfgProto.Automations = make(map[string]*configv1.Automation, len(sortedAutos))
+					for _, name := range sortedAutos {
+						auto := parsedAuto.Automations[name]
+						checkBashCacheWarnings(p, kind, name, auto, res)
+						entries = append(entries, "automation:"+name)
+						cfgProto.Automations[name] = automationToProto(auto)
+					}
+				}
+			}
+		}
+
+		res.Entries = entries
+		res.EntryCount = int32(len(entries))
+		if opts.IncludeParsed {
+			res.Parsed = &configv1.FileValidationResult_Config{
+				Config: cfgProto,
+			}
+		}
+		return res
+
 	case configv1.ConfigKind_CONFIG_KIND_AUTOMATIONS:
-		parsed, problems, err := automationspec.ParsePartial(data)
+		var (
+			parsed   *automationspec.File
+			problems []automationspec.AutomationProblem
+			err      error
+		)
+		switch {
+		case gitslicecfg.IsAutomationSplitPath(p):
+			parsed, problems, err = automationspec.ParseSplitPartialWithBase(gitslicecfg.AutomationSplitName(p), data, base)
+		case gitslicecfg.IsWorkflowPath(p):
+			parsed, problems, err = automationspec.ParseWorkflowPartial(gitslicecfg.WorkflowName(p), data)
+		default:
+			return unsupportedConfigResult(res, p, kind, sev)
+		}
 		if err != nil {
 			addIssue("", err.Error())
 			return res
@@ -327,113 +573,6 @@ func validateFileInternal(p string, kind configv1.ConfigKind, data []byte, opts 
 			if opts.IncludeParsed {
 				res.Parsed = &configv1.FileValidationResult_Automations{
 					Automations: AutomationsToProto(parsed),
-				}
-			}
-		}
-		return res
-
-	case configv1.ConfigKind_CONFIG_KIND_OWNERS:
-		folder := folderFromConfigPath(p)
-		parsed, err := owners.Parse(folder, data)
-		if err != nil {
-			addIssue("", err.Error())
-			return res
-		}
-		if parsed != nil {
-			entries := make([]string, 0, len(parsed.Rules))
-			for _, rule := range parsed.Rules {
-				entries = append(entries, strings.Join(rule.Paths, ", "))
-			}
-			res.Entries = entries
-			res.EntryCount = int32(len(entries))
-			if opts.IncludeParsed {
-				res.Parsed = &configv1.FileValidationResult_Owners{
-					Owners: OwnersToProto(parsed),
-				}
-			}
-		}
-		return res
-
-	case configv1.ConfigKind_CONFIG_KIND_MERGE:
-		folder := folderFromConfigPath(p)
-		parsed, err := mergerules.Parse(folder, data)
-		if err != nil {
-			addIssue("", err.Error())
-			return res
-		}
-		if parsed != nil {
-			entries := make([]string, 0, len(parsed.Rules)+1)
-			if parsed.MergeOnSubmit != nil {
-				entries = append(entries, fmt.Sprintf("merge_on_submit=%t", *parsed.MergeOnSubmit))
-			}
-			for _, rule := range parsed.Rules {
-				entries = append(entries, strings.Join(rule.Paths, ", "))
-			}
-			res.Entries = entries
-			res.EntryCount = int32(len(entries))
-			if opts.IncludeParsed {
-				res.Parsed = &configv1.FileValidationResult_Merge{
-					Merge: MergeToProto(parsed),
-				}
-			}
-		}
-		return res
-
-	case configv1.ConfigKind_CONFIG_KIND_HOOKS:
-		folder := folderFromConfigPath(p)
-		parsed, err := hooks.Parse(folder, data)
-		if err != nil {
-			addIssue("", err.Error())
-			return res
-		}
-		if parsed != nil {
-			entries := make([]string, 0, len(parsed.Hooks))
-			for _, h := range parsed.Hooks {
-				entries = append(entries, h.Name)
-			}
-			res.Entries = entries
-			res.EntryCount = int32(len(entries))
-			if opts.IncludeParsed {
-				res.Parsed = &configv1.FileValidationResult_Hooks{
-					Hooks: HooksToProto(parsed),
-				}
-			}
-		}
-		return res
-
-	case configv1.ConfigKind_CONFIG_KIND_AGENT:
-		folder := folderFromConfigPath(p)
-		parsed, err := agentconfig.Parse(folder, data)
-		if err != nil {
-			addIssue("", err.Error())
-			return res
-		}
-		if parsed != nil {
-			var entries []string
-			for _, g := range parsed.Guides {
-				entries = append(entries, "guide:"+g)
-			}
-			for _, v := range parsed.Verify {
-				label := v.Name
-				if label == "" {
-					label = v.Run
-				}
-				entries = append(entries, "verify:"+label)
-			}
-			for _, s := range parsed.Skills {
-				entries = append(entries, "skill:"+s)
-			}
-			for _, h := range parsed.Harnesses {
-				entries = append(entries, "harness:"+h)
-			}
-			if parsed.MCP != nil {
-				entries = append(entries, "mcp")
-			}
-			res.Entries = entries
-			res.EntryCount = int32(len(entries))
-			if opts.IncludeParsed {
-				res.Parsed = &configv1.FileValidationResult_Agent{
-					Agent: AgentToProto(parsed),
 				}
 			}
 		}
@@ -467,18 +606,41 @@ func validateFileInternal(p string, kind configv1.ConfigKind, data []byte, opts 
 		return res
 
 	default:
-		issue := &configv1.ValidationIssue{
-			Path:     p,
-			Kind:     kind,
-			Code:     CodeUnsupportedConfig,
-			Severity: sev,
-			Message:  fmt.Sprintf("unsupported config file %q (supported under .gitslice/: %s)", p, strings.Join(SupportedConfigNames(), ", ")),
-		}
-		res.Issues = append(res.Issues, issue)
-		if sev == configv1.ValidationSeverity_VALIDATION_SEVERITY_ERROR {
-			res.Valid = false
-		}
-		return res
+		return unsupportedConfigResult(res, p, kind, sev)
+	}
+}
+
+func unsupportedConfigResult(res *configv1.FileValidationResult, p string, kind configv1.ConfigKind, sev configv1.ValidationSeverity) *configv1.FileValidationResult {
+	msg := fmt.Sprintf("unsupported config file %q (supported under .gitslice/: %s, automations/*.yaml, workflows/*.yaml)", p, strings.Join(SupportedConfigNames(), ", "))
+	if IsLegacyStandaloneConfigPath(p) {
+		msg = fmt.Sprintf("legacy standalone config file %q is no longer supported; consolidate into .gitslice/config.yaml (supported under .gitslice/: %s, automations/*.yaml, workflows/*.yaml)", p, strings.Join(SupportedConfigNames(), ", "))
+	}
+	issue := &configv1.ValidationIssue{
+		Path:     p,
+		Kind:     kind,
+		Code:     CodeUnsupportedConfig,
+		Severity: sev,
+		Message:  msg,
+	}
+	res.Issues = append(res.Issues, issue)
+	if sev == configv1.ValidationSeverity_VALIDATION_SEVERITY_ERROR {
+		res.Valid = false
+	}
+	return res
+}
+
+// IsLegacyStandaloneConfigPath reports whether p names a retired standalone
+// .gitslice/{automations,checks,owners,merge,cache,hooks,agent,schemas}.yaml file.
+func IsLegacyStandaloneConfigPath(p string) bool {
+	cleaned := cleanSlashPath(p)
+	if path.Base(path.Dir(cleaned)) != ".gitslice" {
+		return false
+	}
+	switch path.Base(cleaned) {
+	case "automations.yaml", "checks.yaml", "owners.yaml", "merge.yaml", "cache.yaml", "hooks.yaml", "agent.yaml", "schemas.yaml":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -503,6 +665,42 @@ func classifyErrorCode(msg string) string {
 		return CodeSyntaxError
 	}
 	return CodeSchemaError
+}
+
+var unknownFieldDetailPattern = regexp.MustCompile(`field ([^\s]+) not found in type ([^\s;,\n]+)`)
+
+func annotateUnknownFieldMessage(msg string) string {
+	matches := unknownFieldDetailPattern.FindStringSubmatch(msg)
+	if len(matches) != 3 {
+		return msg
+	}
+	field := strings.ToLower(strings.Trim(matches[1], `"'`))
+	typeName := strings.ToLower(strings.Trim(matches[2], `"'`))
+	hint := unknownFieldHint(field, typeName)
+	if hint == "" || strings.Contains(msg, hint) {
+		return msg
+	}
+	return msg + " (" + hint + ")"
+}
+
+func unknownFieldHint(field, typeName string) string {
+	switch field {
+	case "collapse_queued", "collapse-queued", "cancel_in_progress", "cancel-in-progress", "cancel_superseded", "cancel-superseded", "serial":
+		return "hint: use concurrency: cancel-superseded | collapse-queued | serial | parallel"
+	case "runs-on":
+		return "hint: use runs_on (with underscore)"
+	case "working-dir", "working_directory", "workdir":
+		return "hint: use working_dir"
+	case "timeout_minutes", "timeout-minutes":
+		return "hint: use timeout (e.g. \"20m\")"
+	case "needs", "depends_on", "depends-on":
+		return "hint: compose sequential stages with action.steps"
+	case "if":
+		if strings.Contains(typeName, "rawautomation") {
+			return "hint: use paths/changes filters at automation level, or step-level if:"
+		}
+	}
+	return ""
 }
 
 func extractLine(msg string) int32 {

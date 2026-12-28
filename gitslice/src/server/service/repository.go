@@ -17,6 +17,7 @@ import (
 	"gitslice.io/gitslice/server/internal/gitimport"
 	"gitslice.io/gitslice/server/internal/searchshard"
 	"gitslice.io/gitslice/server/storage"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -36,7 +37,9 @@ type RepositoryService struct {
 	// Derived serves versioned derived data (fsnodes, skeleton_manifests); optional.
 	Derived *derived.Manager
 	// SearchIndex serves stateless range-read trigram & symbol shards (design/42); optional.
-	SearchIndex    *searchshard.Service
+	SearchIndex *searchshard.Service
+	// CodeIntel serves compiler-precise SCIP symbol lookups for `sym:` queries in SearchCode; optional.
+	CodeIntel      *CodeIntelService
 	validator      diffValidator
 	changesetsCore *changesetCore
 
@@ -45,11 +48,14 @@ type RepositoryService struct {
 	importClones     *gitimport.CloneCache
 	// importFlights serializes imports of one source into one place.
 	importFlights gitimport.Flights
+	// blameFlight deduplicates concurrent identical BlameFile walks (e.g. hover prefetch + click).
+	blameFlight singleflight.Group
 	// lastBulkImportUnixNano records recent bulk import batch activity so
 	// background blame warming pauses until the import finishes.
 	lastBulkImportUnixNano atomic.Int64
 
-	gate *activity.Gate
+	gate              *activity.Gate
+	onCommitPublished func(targetRef string)
 
 	publishedTreesMu   sync.Mutex
 	publishedRootTrees map[string]struct{}
@@ -248,17 +254,45 @@ func (s *RepositoryService) authorizeAccountRefRead(ctx context.Context, subject
 }
 
 func (s *RepositoryService) GetRef(ctx context.Context, req *corev1.GetRefRequest) (*corev1.Ref, error) {
+	subjectID := optionalSubject(ctx)
 	refName := strings.TrimSpace(req.GetRefName())
-	if refName == "" {
-		refName = storage.DefaultTargetRef
-	}
-	if refName != storage.DefaultTargetRef {
-		account, ok := storage.ParseAccountMainRef(refName)
-		if !ok {
-			return nil, status.Errorf(codes.InvalidArgument, "target ref %q is not supported", refName)
-		}
-		if err := s.authorizeAccountRefRead(ctx, optionalSubject(ctx), account); err != nil {
+	switch {
+	case req.GetSlice() != nil && (strings.TrimSpace(req.GetSlice().GetAccount()) != "" || strings.TrimSpace(req.GetSlice().GetSlice()) != ""):
+		slice, err := resolveAuthorizedSlice(ctx, s.Auth, s.Slices, subjectID, req.GetSlice(), authz.ActionRead)
+		if err != nil {
 			return nil, err
+		}
+		resolved, err := resolveSliceTargetRef(ctx, s.Auth, slice, refName)
+		if err != nil {
+			return nil, err
+		}
+		refName = resolved
+	case strings.TrimSpace(req.GetAccount()) != "":
+		account := strings.TrimSpace(req.GetAccount())
+		resolved, err := resolveAccountTargetRef(ctx, s.Auth, account, refName)
+		if err != nil {
+			return nil, err
+		}
+		if resolved != storage.DefaultTargetRef {
+			if acct, ok := storage.ParseAccountMainRef(resolved); ok {
+				if err := s.authorizeAccountRefRead(ctx, subjectID, acct); err != nil {
+					return nil, err
+				}
+			}
+		}
+		refName = resolved
+	default:
+		if refName == "" {
+			refName = storage.DefaultTargetRef
+		}
+		if refName != storage.DefaultTargetRef {
+			account, ok := storage.ParseAccountMainRef(refName)
+			if !ok {
+				return nil, status.Errorf(codes.InvalidArgument, "target ref %q is not supported", refName)
+			}
+			if err := s.authorizeAccountRefRead(ctx, subjectID, account); err != nil {
+				return nil, err
+			}
 		}
 	}
 	ref, err := s.Repository.GetRef(ctx, refName)

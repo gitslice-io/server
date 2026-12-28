@@ -2,42 +2,66 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"gitslice.io/gitslice/core/objectid"
+	"gitslice.io/gitslice/core/objectstore"
 	"gitslice.io/gitslice/server/storage"
 )
 
 // AutomationStore keeps trigger runs in memory (design/34_triggers.md).
 type AutomationStore struct {
-	mu        sync.Mutex
-	runs      map[string]*storage.AutomationRun
-	logs      map[string][]storage.AutomationRunLog
-	artifacts map[string]storage.AutomationArtifact
-	caches    map[string]storage.AutomationCache
+	mu          sync.Mutex
+	events      *EventStore
+	objects     objectstore.Store
+	runs        map[string]*storage.AutomationRun
+	logs        map[string][]storage.AutomationRunLog
+	artifacts   map[string]storage.AutomationArtifact
+	caches      map[string]storage.AutomationCache
+	schedules   map[string]storage.AutomationSchedule
+	webhooks    map[string]storage.InboundWebhook
+	definitions map[string]storage.AutomationDefinitionRecord
+	problems    map[string]storage.AutomationDefinitionProblem
+	sliceGrants map[string]storage.AutomationSliceGrant
+}
+
+// SetObjectStore configures object storage for cleaning up unreferenced
+// expired automation artifact and cache payloads during PruneAutomationRuns.
+func (s *AutomationStore) SetObjectStore(objects objectstore.Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.objects = objects
 }
 
 func NewAutomationStore() *AutomationStore {
 	return &AutomationStore{
-		runs:      map[string]*storage.AutomationRun{},
-		logs:      map[string][]storage.AutomationRunLog{},
-		artifacts: map[string]storage.AutomationArtifact{},
-		caches:    map[string]storage.AutomationCache{},
+		runs:        map[string]*storage.AutomationRun{},
+		logs:        map[string][]storage.AutomationRunLog{},
+		artifacts:   map[string]storage.AutomationArtifact{},
+		caches:      map[string]storage.AutomationCache{},
+		schedules:   map[string]storage.AutomationSchedule{},
+		webhooks:    map[string]storage.InboundWebhook{},
+		definitions: map[string]storage.AutomationDefinitionRecord{},
+		problems:    map[string]storage.AutomationDefinitionProblem{},
+		sliceGrants: map[string]storage.AutomationSliceGrant{},
 	}
 }
 
 func copyRun(run *storage.AutomationRun) storage.AutomationRun {
 	out := *run
 	out.State = append([]byte(nil), run.State...)
+	out.CheckoutPrefixes = append([]string(nil), run.CheckoutPrefixes...)
 	if len(run.Outputs) > 0 {
 		out.Outputs = make(map[string]string, len(run.Outputs))
 		for k, v := range run.Outputs {
 			out.Outputs[k] = v
 		}
 	}
+	out.Metrics = storage.NormalizeRunMetrics(run.Metrics)
 	return out
 }
 
@@ -134,8 +158,53 @@ func (s *AutomationStore) ListAutomationRuns(ctx context.Context, f storage.Auto
 		}
 		return out, nil
 	}
+	folder := strings.TrimRight(strings.TrimSpace(f.Folder), "/")
+	eventKind := strings.TrimSpace(f.EventKind)
+	statusFilter := strings.TrimSpace(f.Status)
+	beforeID := strings.TrimSpace(f.BeforeID)
 	out := s.list(func(r *storage.AutomationRun) bool {
-		return r.ParentRunID == "" && (f.Account == "" || r.Account == f.Account) && (f.AutomationID == "" || r.AutomationID == f.AutomationID) && (f.ChangesetID == "" || r.ChangesetID == f.ChangesetID)
+		if r.ParentRunID != "" {
+			return false
+		}
+		if f.Account != "" && r.Account != f.Account {
+			return false
+		}
+		if f.AutomationID != "" && r.AutomationID != f.AutomationID {
+			return false
+		}
+		if f.ChangesetID != "" && r.ChangesetID != f.ChangesetID {
+			return false
+		}
+		if folder != "" && strings.TrimRight(r.Folder, "/") != folder {
+			return false
+		}
+		if len(f.FolderPrefixes) > 0 {
+			matched := false
+			for _, prefix := range f.FolderPrefixes {
+				if folderMatchesPrefix(r.Folder, prefix) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		if eventKind != "" && r.EventKind != eventKind {
+			return false
+		}
+		if statusFilter != "" && r.Status != statusFilter {
+			return false
+		}
+		if !f.BeforeCreatedAt.IsZero() {
+			if r.CreatedAt.After(f.BeforeCreatedAt) {
+				return false
+			}
+			if r.CreatedAt.Equal(f.BeforeCreatedAt) && r.ID >= beforeID {
+				return false
+			}
+		}
+		return true
 	})
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
@@ -151,6 +220,10 @@ func (s *AutomationStore) ListAutomationRuns(ctx context.Context, f storage.Auto
 }
 
 func (s *AutomationStore) ClaimAutomationRun(ctx context.Context, id string, lease time.Duration) (*storage.AutomationRun, error) {
+	return s.ClaimAutomationRunForRunner(ctx, id, lease, "")
+}
+
+func (s *AutomationStore) ClaimAutomationRunForRunner(ctx context.Context, id string, lease time.Duration, daemonID string) (*storage.AutomationRun, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	run := s.runs[strings.TrimSpace(id)]
@@ -161,11 +234,31 @@ func (s *AutomationStore) ClaimAutomationRun(ctx context.Context, id string, lea
 		return nil, storage.ErrConflict
 	}
 	now := time.Now().UTC()
+	if strings.TrimSpace(run.TargetSliceID) != "" {
+		var reason string
+		requiresGrant, serr := memRunSpecRequiresSliceGrant(run.Spec)
+		if serr != nil {
+			reason = fmt.Sprintf("slice binding claim denied: %v", serr)
+		} else if requiresGrant {
+			reason = s.verifySliceGrantLocked(run)
+		}
+		if reason != "" {
+			run.Status = storage.AutomationRunErrored
+			run.Error = reason
+			run.LeaseUntil = time.Time{}
+			run.FinishedAt = now
+			run.UpdatedAt = now
+			return nil, fmt.Errorf("%w: %s", storage.ErrUnauthorized, reason)
+		}
+	}
 	run.Status = storage.AutomationRunRunning
 	run.Attempt++
 	run.LeaseUntil = now.Add(lease)
 	if run.StartedAt.IsZero() {
 		run.StartedAt = now
+	}
+	if d := strings.TrimSpace(daemonID); d != "" {
+		run.RunnerDaemonID = d
 	}
 	run.Error = ""
 	run.UpdatedAt = now
@@ -221,6 +314,12 @@ func (s *AutomationStore) UpdateAutomationRun(ctx context.Context, id string, fr
 		run.FinishedAt = now
 	} else {
 		run.FinishedAt = time.Time{}
+	}
+	if norm := storage.NormalizeRunMetrics(u.Metrics); norm != nil {
+		run.Metrics = norm
+	}
+	if d := strings.TrimSpace(u.RunnerDaemonID); d != "" {
+		run.RunnerDaemonID = d
 	}
 	run.UpdatedAt = now
 	out := copyRun(run)
@@ -323,6 +422,20 @@ func (s *AutomationStore) SetAutomationRunOutput(ctx context.Context, id, key, v
 	return nil
 }
 
+func (s *AutomationStore) DeleteAutomationRunOutput(ctx context.Context, id, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run := s.runs[strings.TrimSpace(id)]
+	if run == nil || storage.AutomationRunFinal(run.Status) {
+		return storage.ErrConflict
+	}
+	if run.Outputs != nil {
+		delete(run.Outputs, key)
+	}
+	run.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
 func (s *AutomationStore) CountActiveAutomationRuns(ctx context.Context, account string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -380,8 +493,12 @@ func (s *AutomationStore) HasAutomationFiles(ctx context.Context) (bool, error) 
 }
 
 func (s *AutomationStore) PruneAutomationRuns(ctx context.Context, before time.Time) error {
+	type cacheCandidate struct {
+		account string
+		sha256  string
+	}
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	for id, run := range s.runs {
 		if storage.AutomationRunFinal(run.Status) && run.FinishedAt.Before(before) {
@@ -389,17 +506,105 @@ func (s *AutomationStore) PruneAutomationRuns(ctx context.Context, before time.T
 			delete(s.logs, id)
 		}
 	}
+
+	var expiredArtifactSHAs []string
+	seenArtifactSHAs := map[string]struct{}{}
 	for k, art := range s.artifacts {
 		if !art.ExpiresAt.IsZero() && art.ExpiresAt.Before(now) {
+			if sha := strings.TrimSpace(art.SHA256); sha != "" {
+				if _, dup := seenArtifactSHAs[sha]; !dup {
+					seenArtifactSHAs[sha] = struct{}{}
+					expiredArtifactSHAs = append(expiredArtifactSHAs, sha)
+				}
+			}
 			delete(s.artifacts, k)
 		}
 	}
+
+	var expiredCaches []cacheCandidate
+	seenCaches := map[cacheCandidate]struct{}{}
 	for k, c := range s.caches {
 		if !c.ExpiresAt.IsZero() && c.ExpiresAt.Before(now) {
+			acct := strings.TrimSpace(c.Account)
+			sha := strings.TrimSpace(c.SHA256)
+			if acct != "" && sha != "" {
+				cand := cacheCandidate{account: acct, sha256: sha}
+				if _, dup := seenCaches[cand]; !dup {
+					seenCaches[cand] = struct{}{}
+					expiredCaches = append(expiredCaches, cand)
+				}
+			}
 			delete(s.caches, k)
 		}
 	}
+
+	objects := s.objects
+	var keysToDelete []string
+	if objects != nil && (len(expiredArtifactSHAs) > 0 || len(expiredCaches) > 0) {
+		liveArtifactSHAs := make(map[string]struct{}, len(s.artifacts))
+		for _, art := range s.artifacts {
+			if sha := strings.TrimSpace(art.SHA256); sha != "" {
+				liveArtifactSHAs[sha] = struct{}{}
+			}
+		}
+		for _, sha := range expiredArtifactSHAs {
+			if _, live := liveArtifactSHAs[sha]; !live {
+				keysToDelete = append(keysToDelete, storage.AutomationArtifactObjectKey(sha))
+			}
+		}
+
+		liveCaches := make(map[cacheCandidate]struct{}, len(s.caches))
+		for _, c := range s.caches {
+			acct := strings.TrimSpace(c.Account)
+			sha := strings.TrimSpace(c.SHA256)
+			if acct != "" && sha != "" {
+				liveCaches[cacheCandidate{account: acct, sha256: sha}] = struct{}{}
+			}
+		}
+		for _, cand := range expiredCaches {
+			if _, live := liveCaches[cand]; !live {
+				keysToDelete = append(keysToDelete, storage.AutomationCacheObjectKey(cand.account, cand.sha256))
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	deleteMemoryAutomationObjectKeys(ctx, objects, keysToDelete)
 	return nil
+}
+
+func deleteMemoryAutomationObjectKeys(ctx context.Context, objects objectstore.Store, keys []string) {
+	if objects == nil || len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	if batchDeleter, ok := objects.(storage.ObjectBatchDeleter); ok {
+		for start := 0; start < len(keys); start += storage.DefaultObjectGCBatchDeleteLimit {
+			if ctx.Err() != nil {
+				return
+			}
+			end := start + storage.DefaultObjectGCBatchDeleteLimit
+			if end > len(keys) {
+				end = len(keys)
+			}
+			chunk := keys[start:end]
+			if err := batchDeleter.DeleteBatch(ctx, chunk); err != nil {
+				for _, key := range chunk {
+					if ctx.Err() != nil {
+						return
+					}
+					_ = objects.Delete(ctx, key)
+				}
+			}
+		}
+		return
+	}
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = objects.Delete(ctx, key)
+	}
 }
 
 func (s *AutomationStore) PutAutomationArtifact(ctx context.Context, artifact storage.AutomationArtifact) (*storage.AutomationArtifact, error) {
@@ -525,5 +730,267 @@ func (s *AutomationStore) ListQueuedRunnerRuns(ctx context.Context, account, run
 	if len(out) > limit {
 		out = out[:limit]
 	}
+	return out, nil
+}
+
+func (s *AutomationStore) SyncFolderSchedules(ctx context.Context, account, folder string, schedules []storage.AutomationSchedule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account = strings.TrimSpace(account)
+	folder = strings.TrimSpace(folder)
+	if account == "" || folder == "" {
+		return nil
+	}
+	if s.schedules == nil {
+		s.schedules = map[string]storage.AutomationSchedule{}
+	}
+	now := time.Now().UTC()
+	keep := map[string]bool{}
+	for _, sc := range schedules {
+		id := strings.TrimSpace(sc.AutomationID)
+		if id == "" {
+			continue
+		}
+		key := account + "\x00" + id
+		keep[key] = true
+		tz := strings.TrimSpace(sc.Timezone)
+		if tz == "" {
+			tz = "UTC"
+		}
+		sc.Account = account
+		sc.Folder = folder
+		sc.AutomationID = id
+		sc.Timezone = tz
+		sc.NextFireAt = sc.NextFireAt.UTC().Truncate(time.Microsecond)
+		sc.UpdatedAt = now
+		if prev, ok := s.schedules[key]; ok {
+			if prev.CronExpr == sc.CronExpr && prev.Timezone == tz && !prev.NextFireAt.IsZero() {
+				sc.NextFireAt = prev.NextFireAt
+				sc.LastFiredAt = prev.LastFiredAt
+				sc.ScheduleGen = prev.ScheduleGen
+				if sc.ScheduleGen <= 0 {
+					sc.ScheduleGen = 1
+				}
+			} else {
+				prevGen := prev.ScheduleGen
+				if prevGen <= 0 {
+					prevGen = 1
+				}
+				sc.ScheduleGen = prevGen + 1
+			}
+		} else {
+			sc.ScheduleGen = 1
+		}
+		s.schedules[key] = sc
+	}
+	for k, prev := range s.schedules {
+		if prev.Account == account && prev.Folder == folder && !keep[k] {
+			delete(s.schedules, k)
+		}
+	}
+	return nil
+}
+
+func (s *AutomationStore) ClaimDueSchedules(ctx context.Context, now time.Time, limit int, nextFireFn func(storage.AutomationSchedule) (time.Time, error)) ([]storage.AutomationSchedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		limit = 50
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	var due []storage.AutomationSchedule
+	for _, sc := range s.schedules {
+		if !sc.NextFireAt.After(now) {
+			if sc.ScheduleGen <= 0 {
+				sc.ScheduleGen = 1
+			}
+			due = append(due, sc)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].NextFireAt.Equal(due[j].NextFireAt) {
+			return due[i].NextFireAt.Before(due[j].NextFireAt)
+		}
+		return due[i].AutomationID < due[j].AutomationID
+	})
+	if len(due) > limit {
+		due = due[:limit]
+	}
+	for i := range due {
+		key := due[i].Account + "\x00" + due[i].AutomationID
+		nextFire := now.Add(15 * time.Minute).UTC().Truncate(time.Microsecond)
+		if nextFireFn != nil {
+			if computed, err := nextFireFn(due[i]); err == nil && computed.After(now) {
+				nextFire = computed.UTC().Truncate(time.Microsecond)
+			}
+		}
+		updated := due[i]
+		updated.LastFiredAt = now
+		updated.NextFireAt = nextFire
+		updated.UpdatedAt = now
+		s.schedules[key] = updated
+		due[i].LastFiredAt = now
+	}
+	return due, nil
+}
+
+func (s *AutomationStore) ClaimDueSchedulesWithEvents(
+	ctx context.Context,
+	now time.Time,
+	limit int,
+	nextFireFn func(storage.AutomationSchedule) (time.Time, error),
+	buildEventFn func(ctx context.Context, sc storage.AutomationSchedule) (*storage.Event, error),
+) ([]storage.Event, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var due []storage.AutomationSchedule
+	for _, sc := range s.schedules {
+		if !sc.NextFireAt.After(now) {
+			if sc.ScheduleGen <= 0 {
+				sc.ScheduleGen = 1
+			}
+			due = append(due, sc)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].NextFireAt.Equal(due[j].NextFireAt) {
+			return due[i].NextFireAt.Before(due[j].NextFireAt)
+		}
+		return due[i].AutomationID < due[j].AutomationID
+	})
+	if len(due) > limit {
+		due = due[:limit]
+	}
+	var emitted []storage.Event
+	for _, sc := range due {
+		if buildEventFn == nil {
+			continue
+		}
+		ev, err := buildEventFn(ctx, sc)
+		if err != nil || ev == nil {
+			continue
+		}
+		if ev.ID == "" {
+			ev.ID = storage.ScheduleFireEventID(sc.Account, sc.AutomationID, sc.ScheduleGen, sc.CronExpr, sc.Timezone, sc.NextFireAt)
+		}
+		key := sc.Account + "\x00" + sc.AutomationID
+		cur, ok := s.schedules[key]
+		if !ok || !cur.NextFireAt.Equal(sc.NextFireAt) || (cur.ScheduleGen != sc.ScheduleGen && !(cur.ScheduleGen == 0 && sc.ScheduleGen == 1)) {
+			continue
+		}
+		nextFire := now.Add(15 * time.Minute).UTC().Truncate(time.Microsecond)
+		if nextFireFn != nil {
+			if computed, cerr := nextFireFn(sc); cerr == nil && computed.After(now) {
+				nextFire = computed.UTC().Truncate(time.Microsecond)
+			}
+		}
+		if s.events != nil {
+			insertedEv, inserted, err := s.events.appendEventIdempotent(ctx, *ev)
+			if err != nil {
+				return nil, err
+			}
+			if inserted && insertedEv != nil {
+				emitted = append(emitted, *insertedEv)
+			}
+		} else {
+			emitted = append(emitted, *ev)
+		}
+		updated := sc
+		updated.LastFiredAt = now
+		updated.NextFireAt = nextFire
+		updated.UpdatedAt = now
+		s.schedules[key] = updated
+	}
+	return emitted, nil
+}
+
+func (s *AutomationStore) SyncFolderInboundWebhooks(ctx context.Context, account, folder string, webhooks []storage.InboundWebhook) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account = strings.TrimSpace(account)
+	folder = strings.TrimSpace(folder)
+	if account == "" || folder == "" {
+		return nil
+	}
+	if s.webhooks == nil {
+		s.webhooks = map[string]storage.InboundWebhook{}
+	}
+	now := time.Now().UTC()
+	keep := map[string]bool{}
+	for _, wh := range webhooks {
+		id := strings.TrimSpace(wh.AutomationID)
+		if id == "" {
+			continue
+		}
+		key := account + "\x00" + id
+		keep[key] = true
+		wh.Account = account
+		wh.Folder = folder
+		wh.AutomationID = id
+		wh.UpdatedAt = now
+		s.webhooks[key] = wh
+	}
+	for k, prev := range s.webhooks {
+		if prev.Account == account && prev.Folder == folder && !keep[k] {
+			delete(s.webhooks, k)
+		}
+	}
+	return nil
+}
+
+func (s *AutomationStore) GetInboundWebhook(ctx context.Context, account, automationID string) (*storage.InboundWebhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wh, ok := s.webhooks[strings.TrimSpace(account)+"\x00"+strings.TrimSpace(automationID)]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	out := wh
+	return &out, nil
+}
+
+func (s *AutomationStore) ListTriggerFolders(_ context.Context, account string) ([]storage.TriggerFolder, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account = strings.TrimSpace(account)
+	seen := map[string]storage.TriggerFolder{}
+	for _, sc := range s.schedules {
+		if account != "" && sc.Account != account {
+			continue
+		}
+		seen[sc.Account+"\x00"+sc.Folder] = storage.TriggerFolder{Account: sc.Account, Folder: sc.Folder}
+	}
+	for _, wh := range s.webhooks {
+		if account != "" && wh.Account != account {
+			continue
+		}
+		seen[wh.Account+"\x00"+wh.Folder] = storage.TriggerFolder{Account: wh.Account, Folder: wh.Folder}
+	}
+	for _, def := range s.definitions {
+		if account != "" && def.Account != account {
+			continue
+		}
+		seen[def.Account+"\x00"+def.Folder] = storage.TriggerFolder{Account: def.Account, Folder: def.Folder}
+	}
+	for _, prob := range s.problems {
+		if account != "" && prob.Account != account {
+			continue
+		}
+		seen[prob.Account+"\x00"+prob.Folder] = storage.TriggerFolder{Account: prob.Account, Folder: prob.Folder}
+	}
+	out := make([]storage.TriggerFolder, 0, len(seen))
+	for _, tf := range seen {
+		out = append(out, tf)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Account != out[j].Account {
+			return out[i].Account < out[j].Account
+		}
+		return out[i].Folder < out[j].Folder
+	})
 	return out, nil
 }

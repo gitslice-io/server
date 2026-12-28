@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"gitslice.io/gitslice/contracts/gitslicecfg"
 	"gitslice.io/gitslice/contracts/keylock"
 	"gitslice.io/gitslice/core/paths"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
@@ -34,6 +35,7 @@ type GitMirrorPuller struct {
 	MaxCommits          int
 	OutboundPolicy      outbound.Policy
 	AllowPrivateTargets bool
+	OnCommitPublished   func(targetRef string)
 
 	workLocks keylock.Locker
 }
@@ -173,6 +175,9 @@ func (p *GitMirrorPuller) Pull(ctx context.Context, account, sliceSlug string, t
 	if err != nil {
 		return nil, fmt.Errorf("publish followed commits: %w", err)
 	}
+	if len(published) > 0 && p.OnCommitPublished != nil {
+		p.OnCommitPublished(targetRef)
+	}
 	if drainer, ok := p.Changesets.(storage.DerivedIndexStore); ok {
 		if err := drainer.WaitForOutboxDrain(ctx); err != nil {
 			return nil, fmt.Errorf("drain follow index outbox: %w", err)
@@ -257,6 +262,18 @@ func (p *GitMirrorPuller) buildSnapshotCommitSpec(
 	}
 	if err := p.materializeSubmodules(ctx, slice, workDir, commitSHA, mountPath, target, subCacheBase, snapshot, known, 0, map[string]bool{}); err != nil {
 		return storage.GitImportCommitSpec{}, "", false, fmt.Errorf("materialize submodules for %s: %w", commitSHA, err)
+	}
+
+	// Preserve Gitslice-native .gitslice/** files that are absent from the
+	// upstream Git tree so snapshot fallbacks (initial sync or force-push)
+	// never wipe automations, checks, owners, or codeintel configs.
+	for path, file := range previous {
+		if !gitslicecfg.TouchesGitslice(path) {
+			continue
+		}
+		if _, existsInGit := snapshot[path]; !existsInGit {
+			snapshot[path] = file
+		}
 	}
 
 	edits := gitimport.DiffSnapshots(previous, snapshot)

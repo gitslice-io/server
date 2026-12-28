@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gitslice.io/gitslice/core/treestore"
+	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/internal/sqldb"
 	"gitslice.io/gitslice/server/storage"
 )
@@ -211,6 +212,11 @@ func (s *ChangesetStore) processOutboxBatchForRef(ctx context.Context, targetRef
 		kind    string
 		payload []byte
 	}
+	// Optimistically pre-hydrate offloaded Patchset payloads for the next
+	// batch outside the locked write transaction so getPatchsetTx does not hit
+	// object storage (R2/S3) while holding worker_leases + outbox row locks.
+	prehydrated := s.prehydrateOutboxPatchsets(ctx, targetRef, lastID, limit)
+
 	d := dialectForDB(s.db)
 	return inTx(ctx, s.db, func(tx *sql.Tx) (outboxBatchStep, error) {
 		if err := lockOutboxProcessorForRefTx(ctx, tx, d, targetRef); err != nil {
@@ -246,8 +252,38 @@ func (s *ChangesetStore) processOutboxBatchForRef(ctx context.Context, targetRef
 			return outboxBatchStep{}, nil
 		}
 
+		// Best-effort batch pre-hydration for any rows that arrived after the
+		// optimistic pre-fetch, before entering the per-row savepoint loop.
+		var missingPatchsetIDs []string
+		for _, row := range batch {
+			if row.kind != outboxKindCommitPublished {
+				continue
+			}
+			var probe struct {
+				PatchsetID string `json:"patchset_id"`
+			}
+			if decodeJSON(row.payload, &probe) == nil && probe.PatchsetID != "" {
+				if _, ok := prehydrated[probe.PatchsetID]; !ok {
+					missingPatchsetIDs = append(missingPatchsetIDs, probe.PatchsetID)
+				}
+			}
+		}
+		if len(missingPatchsetIDs) > 0 {
+			if loaded, loadErr := s.getPatchsets(ctx, tx, missingPatchsetIDs); loadErr == nil {
+				if prehydrated == nil {
+					prehydrated = loaded
+				} else {
+					for id, ps := range loaded {
+						prehydrated[id] = ps
+					}
+				}
+			}
+		}
+
 		step := outboxBatchStep{count: len(batch)}
 		succeededIDs := make([]int64, 0, len(batch))
+		var lastMaterializedRowID int64
+		var lastMaterializedCommitID string
 		for _, row := range batch {
 			step.lastID = row.id
 			var refProbe struct {
@@ -258,7 +294,8 @@ func (s *ChangesetStore) processOutboxBatchForRef(ctx context.Context, targetRef
 			if _, err := tx.ExecContext(ctx, `savepoint outbox_apply`); err != nil {
 				return step, err
 			}
-			if err := s.applyOutboxRowTx(ctx, tx, row.id, row.kind, row.payload); err != nil {
+			materializedCommitID, err := s.applyOutboxRowTx(ctx, tx, row.kind, row.payload, prehydrated)
+			if err != nil {
 				if _, rollbackErr := tx.ExecContext(ctx, `rollback to savepoint outbox_apply`); rollbackErr != nil {
 					return step, fmt.Errorf("rollback failed outbox row %d apply: %w", row.id, rollbackErr)
 				}
@@ -281,6 +318,10 @@ func (s *ChangesetStore) processOutboxBatchForRef(ctx context.Context, targetRef
 				return step, err
 			}
 			succeededIDs = append(succeededIDs, row.id)
+			if materializedCommitID != "" {
+				lastMaterializedRowID = row.id
+				lastMaterializedCommitID = materializedCommitID
+			}
 			if refProbe.CommitID != "" {
 				step.commitIDs = append(step.commitIDs, refProbe.CommitID)
 			}
@@ -299,30 +340,93 @@ func (s *ChangesetStore) processOutboxBatchForRef(ctx context.Context, targetRef
 				return step, err
 			}
 		}
+		// Advance ref_materialized_heads once for the highest contiguous
+		// processed commit in the batch, after marking succeededIDs processed
+		// so hasEarlierUnprocessedOutboxTx only sees genuinely unapplied or
+		// dead-lettered rows ahead of this batch.
+		if lastMaterializedRowID > 0 && lastMaterializedCommitID != "" {
+			hasEarlierPending, err := hasEarlierUnprocessedOutboxTx(ctx, tx, targetRef, lastMaterializedRowID)
+			if err != nil {
+				return step, err
+			}
+			if !hasEarlierPending {
+				if err := setMaterializedHeadTx(ctx, tx, d, targetRef, lastMaterializedCommitID); err != nil {
+					return step, err
+				}
+			}
+		}
 		return step, nil
 	})
 }
 
-func (s *ChangesetStore) applyOutboxRowTx(ctx context.Context, tx *sql.Tx, rowID int64, kind string, raw []byte) error {
+func (s *ChangesetStore) prehydrateOutboxPatchsets(ctx context.Context, targetRef string, lastID int64, limit int) map[string]*corev1.Patchset {
+	rows, err := s.db.QueryContext(ctx, `
+		select kind, payload
+		from outbox
+		where processed_at is null
+		  and failed_at is null
+		  and target_ref = $1
+		  and id > $2
+		order by id
+		limit $3
+	`, targetRef, lastID, limit)
+	if err != nil {
+		return nil
+	}
+	var patchsetIDs []string
+	for rows.Next() {
+		var kind string
+		var raw []byte
+		if err := rows.Scan(&kind, &raw); err != nil {
+			break
+		}
+		if kind != outboxKindCommitPublished {
+			continue
+		}
+		var probe struct {
+			PatchsetID string `json:"patchset_id"`
+		}
+		if decodeJSON(raw, &probe) == nil && probe.PatchsetID != "" {
+			patchsetIDs = append(patchsetIDs, probe.PatchsetID)
+		}
+	}
+	_ = rows.Close()
+	if len(patchsetIDs) == 0 {
+		return nil
+	}
+	loaded, err := s.getPatchsets(ctx, s.db, patchsetIDs)
+	if err != nil {
+		return nil
+	}
+	return loaded
+}
+
+func (s *ChangesetStore) applyOutboxRowTx(ctx context.Context, tx *sql.Tx, kind string, raw []byte, prehydrated map[string]*corev1.Patchset) (string, error) {
 	switch kind {
 	case outboxKindCommitPublished:
 		var payload commitPublishedPayload
 		if err := decodeJSON(raw, &payload); err != nil {
-			return err
+			return "", err
 		}
-		return s.applyCommitPublishedOutboxTx(ctx, tx, rowID, payload)
+		if err := s.applyCommitPublishedOutboxTx(ctx, tx, payload, prehydrated); err != nil {
+			return "", err
+		}
+		return payload.CommitID, nil
 	case outboxKindGitImportBatchPublished:
 		var payload gitImportBatchOutboxPayload
 		if err := decodeJSON(raw, &payload); err != nil {
-			return err
+			return "", err
 		}
-		return s.applyGitImportBatchPublishedOutboxTx(ctx, tx, rowID, payload)
+		if err := s.applyGitImportBatchPublishedOutboxTx(ctx, tx, payload); err != nil {
+			return "", err
+		}
+		return payload.CommitID, nil
 	default:
-		return fmt.Errorf("%w: unknown outbox kind %q", ErrInvalid, kind)
+		return "", fmt.Errorf("%w: unknown outbox kind %q", ErrInvalid, kind)
 	}
 }
 
-func (s *ChangesetStore) applyCommitPublishedOutboxTx(ctx context.Context, tx *sql.Tx, rowID int64, payload commitPublishedPayload) error {
+func (s *ChangesetStore) applyCommitPublishedOutboxTx(ctx context.Context, tx *sql.Tx, payload commitPublishedPayload, prehydrated map[string]*corev1.Patchset) error {
 	if payload.TargetRef == "" || payload.CommitID == "" || payload.BaseCommitID == "" || (payload.PatchsetID == "" && len(payload.FileEdits) == 0 && len(payload.ChangedPaths) > 0) || payload.CommittedAt.IsZero() {
 		return fmt.Errorf("%w: incomplete commit_published payload", ErrInvalid)
 	}
@@ -332,34 +436,23 @@ func (s *ChangesetStore) applyCommitPublishedOutboxTx(ctx context.Context, tx *s
 	}
 	edits := payload.FileEdits
 	if payload.PatchsetID != "" {
-		patchset, err := getPatchsetTx(ctx, tx, payload.PatchsetID)
-		if err != nil {
-			return err
+		var patchset *corev1.Patchset
+		if prehydrated != nil {
+			patchset = prehydrated[payload.PatchsetID]
+		}
+		if patchset == nil {
+			var err error
+			patchset, err = s.getPatchsetTx(ctx, tx, payload.PatchsetID)
+			if err != nil {
+				return err
+			}
 		}
 		edits = patchset.FileEdits
 	}
-	if err := s.applyEntityHistoryTx(ctx, tx, payload.TargetRef, payload.BaseCommitID, payload.CommitID, edits, payload.CommittedAt); err != nil {
-		return err
-	}
-	// Do not advance ref_materialized_heads past an earlier unapplied or
-	// dead-lettered outbox row for this ref; reads safely fall back to the
-	// authoritative tree store until RebuildDerivedIndexes reconciles it.
-	hasEarlierPending, err := hasEarlierUnprocessedOutboxTx(ctx, tx, payload.TargetRef, rowID)
-	if err != nil {
-		return err
-	}
-	if hasEarlierPending {
-		return nil
-	}
-	// current_path_entities now reflects payload.CommitID for this ref; advance
-	// the materialized-head marker in the same transaction so the read fast path
-	// can serve head reads. Without this the marker would only ever be set by the
-	// manual RebuildDerivedIndexes admin path and the fast path would never engage
-	// in normal operation.
-	return setMaterializedHeadTx(ctx, tx, d, payload.TargetRef, payload.CommitID)
+	return s.applyEntityHistoryTx(ctx, tx, payload.TargetRef, payload.BaseCommitID, payload.CommitID, edits, payload.CommittedAt)
 }
 
-func (s *ChangesetStore) applyGitImportBatchPublishedOutboxTx(ctx context.Context, tx *sql.Tx, rowID int64, payload gitImportBatchOutboxPayload) error {
+func (s *ChangesetStore) applyGitImportBatchPublishedOutboxTx(ctx context.Context, tx *sql.Tx, payload gitImportBatchOutboxPayload) error {
 	if payload.TargetRef == "" || payload.CommitID == "" || payload.CommittedAt.IsZero() {
 		return fmt.Errorf("%w: incomplete git_import_batch_published payload", ErrInvalid)
 	}
@@ -392,7 +485,7 @@ func (s *ChangesetStore) applyGitImportBatchPublishedOutboxTx(ctx context.Contex
 		return err
 	}
 	now := time.Now().UTC()
-	if err := sqldb.ChunkSlice(payload.Upserts, 500, func(chunk []gitImportBatchOutboxUpsert) error {
+	return sqldb.ChunkSlice(payload.Upserts, 500, func(chunk []gitImportBatchOutboxUpsert) error {
 		type resolvedRow struct {
 			accountID string
 			entityID  string
@@ -450,17 +543,7 @@ func (s *ChangesetStore) applyGitImportBatchPublishedOutboxTx(ctx context.Contex
 		}
 		_, err := tx.ExecContext(ctx, cpeQ, cpeArgs...)
 		return err
-	}); err != nil {
-		return err
-	}
-	hasEarlierPending, err := hasEarlierUnprocessedOutboxTx(ctx, tx, payload.TargetRef, rowID)
-	if err != nil {
-		return err
-	}
-	if hasEarlierPending {
-		return nil
-	}
-	return setMaterializedHeadTx(ctx, tx, d, payload.TargetRef, payload.CommitID)
+	})
 }
 
 func hasEarlierUnprocessedOutboxTx(ctx context.Context, tx *sql.Tx, targetRef string, rowID int64) (bool, error) {
@@ -518,11 +601,151 @@ func (s *ChangesetStore) WaitForOutboxDrain(ctx context.Context) error {
 	}
 }
 
+type rebuildPublishedCommit struct {
+	baseCommitID string
+	commitID     string
+	patchsetID   string
+	committedAt  time.Time
+	sequence     int64
+}
+
+func loadPublishedCommitsForRebuild(ctx context.Context, q dbtx, targetRef string, commitIDs []string) ([]rebuildPublishedCommit, error) {
+	commitIDs = uniqueSortedStrings(commitIDs)
+	if len(commitIDs) == 0 {
+		return nil, nil
+	}
+	byCommit := make(map[string]rebuildPublishedCommit, len(commitIDs))
+	if err := sqldb.ChunkSlice(commitIDs, 1000, func(chunk []string) error {
+		inSQL, inArgs := inClauseStrings(2, chunk)
+		args := append([]any{targetRef}, inArgs...)
+		rows, err := q.QueryContext(ctx, `
+			select pending.base_ref_commit_id, pending.commit_id, pending.patchset_id, c.created_at, pending.sequence
+			from pending_publish pending
+			join commits c on c.id = pending.commit_id
+			where pending.target_ref = $1
+			  and pending.status = 'published'
+			  and pending.commit_id in (`+inSQL+`)
+			order by c.created_at, pending.sequence
+		`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var commit rebuildPublishedCommit
+			if err := rows.Scan(&commit.baseCommitID, &commit.commitID, &commit.patchsetID, &commit.committedAt, &commit.sequence); err != nil {
+				return err
+			}
+			byCommit[commit.commitID] = commit
+		}
+		return rows.Err()
+	}); err != nil {
+		return nil, err
+	}
+	// Fallback to submitted changesets for commits whose finished pending_publish
+	// rows were pruned by SQL storage compaction.
+	var missing []string
+	for _, id := range commitIDs {
+		if _, ok := byCommit[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		if err := sqldb.ChunkSlice(missing, 1000, func(chunk []string) error {
+			inSQL, inArgs := inClauseStrings(2, chunk)
+			args := append([]any{targetRef}, inArgs...)
+			rows, err := q.QueryContext(ctx, `
+				select coalesce(c.first_parent_id, ''), cs.commit_id, cs.current_patchset_id, c.created_at
+				from changesets cs
+				join commits c on c.id = cs.commit_id
+				where cs.target_ref = $1
+				  and cs.status = 'submitted'
+				  and cs.commit_id in (`+inSQL+`)
+				  and cs.current_patchset_id is not null
+				order by c.created_at, cs.commit_id
+			`, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var commit rebuildPublishedCommit
+				if err := rows.Scan(&commit.baseCommitID, &commit.commitID, &commit.patchsetID, &commit.committedAt); err != nil {
+					return err
+				}
+				if commit.patchsetID == "" {
+					continue
+				}
+				byCommit[commit.commitID] = commit
+			}
+			return rows.Err()
+		}); err != nil {
+			return nil, err
+		}
+	}
+	commits := make([]rebuildPublishedCommit, 0, len(byCommit))
+	for _, commit := range byCommit {
+		commits = append(commits, commit)
+	}
+	sort.Slice(commits, func(i, j int) bool {
+		if commits[i].committedAt.Equal(commits[j].committedAt) {
+			if commits[i].sequence != commits[j].sequence {
+				return commits[i].sequence < commits[j].sequence
+			}
+			return commits[i].commitID < commits[j].commitID
+		}
+		return commits[i].committedAt.Before(commits[j].committedAt)
+	})
+	return commits, nil
+}
+
 func (s *ChangesetStore) RebuildDerivedIndexes(ctx context.Context, targetRef string) error {
 	if targetRef == "" {
 		targetRef = DefaultTargetRef
 	}
+	targetAccount, isAccountRef := storage.ParseAccountMainRef(targetRef)
+
+	// Prefetch and strictly hydrate all required archived patchset payloads
+	// OUTSIDE the SQL write lock so object-store I/O does not hold locks and
+	// missing/corrupt archived payloads abort before mutating any index rows.
+	var preHeadCommitID string
+	if err := s.db.QueryRowContext(ctx, `select commit_id from refs where name = $1`, targetRef).Scan(&preHeadCommitID); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	preBaseline, err := loadAccountEntityBaseline(ctx, s.db, targetRef)
+	if err != nil {
+		return err
+	}
+	preStopCommit := ""
+	if preBaseline != nil {
+		preStopCommit = preBaseline.ForkCommitID
+	}
 	d := dialectForDB(s.db)
+	preCommits, err := walkCommitsUpToBoundary(ctx, s.db, d, preHeadCommitID, preStopCommit)
+	if err != nil {
+		return err
+	}
+	preCommitIDs := make([]string, 0, len(preCommits))
+	for _, c := range preCommits {
+		preCommitIDs = append(preCommitIDs, c.id)
+	}
+	prePublished, err := loadPublishedCommitsForRebuild(ctx, s.db, targetRef, preCommitIDs)
+	if err != nil {
+		return err
+	}
+	prePatchsetIDs := make([]string, 0, len(prePublished))
+	for _, c := range prePublished {
+		if c.patchsetID != "" {
+			prePatchsetIDs = append(prePatchsetIDs, c.patchsetID)
+		}
+	}
+	prehydrated, err := s.getPatchsetsStrict(ctx, s.db, prePatchsetIDs)
+	if err != nil {
+		return err
+	}
+
 	return execInTx(ctx, s.db, func(tx *sql.Tx) error {
 		if err := lockOutboxProcessorForRefTx(ctx, tx, d, targetRef); err != nil {
 			return err
@@ -544,6 +767,63 @@ func (s *ChangesetStore) RebuildDerivedIndexes(ctx context.Context, targetRef st
 		if err := lockTargetOutboxRowsTx(ctx, tx, targetRef); err != nil {
 			return err
 		}
+
+		baseline, err := loadAccountEntityBaseline(ctx, tx, targetRef)
+		if err != nil {
+			return err
+		}
+		allReachable, err := walkCommitsUpToBoundary(ctx, tx, d, currentCommitID, "")
+		if err != nil {
+			return err
+		}
+		stopCommit := ""
+		if baseline != nil {
+			stopCommit = baseline.ForkCommitID
+		}
+		postForkCommits, err := walkCommitsUpToBoundary(ctx, tx, d, currentCommitID, stopCommit)
+		if err != nil {
+			return err
+		}
+		postForkCommitIDs := make([]string, 0, len(postForkCommits))
+		for _, c := range postForkCommits {
+			postForkCommitIDs = append(postForkCommitIDs, c.id)
+		}
+		published, err := loadPublishedCommitsForRebuild(ctx, tx, targetRef, postForkCommitIDs)
+		if err != nil {
+			return err
+		}
+		// Strictly hydrate any commits that landed between the unlocked
+		// prefetch and acquiring the ref lock, BEFORE deleting existing indexes.
+		var missingPatchsetIDs []string
+		for _, c := range published {
+			if c.patchsetID == "" {
+				continue
+			}
+			if _, ok := prehydrated[c.patchsetID]; !ok {
+				missingPatchsetIDs = append(missingPatchsetIDs, c.patchsetID)
+			}
+		}
+		if len(missingPatchsetIDs) > 0 {
+			extra, err := s.getPatchsetsStrict(ctx, tx, missingPatchsetIDs)
+			if err != nil {
+				return err
+			}
+			for id, ps := range extra {
+				prehydrated[id] = ps
+			}
+		}
+
+		var targetAccountID string
+		if isAccountRef {
+			if err := tx.QueryRowContext(ctx, `select id from accounts where slug = $1`, targetAccount).Scan(&targetAccountID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		allocs, err := loadEntityAllocationsForCommitsTx(ctx, tx, postForkCommitIDs, targetAccountID)
+		if err != nil {
+			return err
+		}
+
 		if _, err := tx.ExecContext(ctx, `delete from commit_changed_paths where target_ref = $1`, targetRef); err != nil {
 			return err
 		}
@@ -553,17 +833,35 @@ func (s *ChangesetStore) RebuildDerivedIndexes(ctx context.Context, targetRef st
 		if _, err := tx.ExecContext(ctx, `delete from current_path_entities where target_ref = $1`, targetRef); err != nil {
 			return err
 		}
-		if err := deleteOrphanEntitiesTx(ctx, tx); err != nil {
+		if err := deleteOrphanEntitiesTx(ctx, tx, targetAccountID); err != nil {
 			return err
 		}
-		if err := rebuildCommitChangedPathsTx(ctx, tx, d, targetRef); err != nil {
+		if err := rebuildCommitChangedPathsFromCommitsTx(ctx, tx, d, targetRef, targetAccount, allReachable); err != nil {
 			return err
 		}
-		if err := rebuildEntityHistoryTx(ctx, tx, s, targetRef); err != nil {
+		if baseline != nil {
+			if err := restoreAccountEntityBaselineTx(ctx, tx, d, targetRef, baseline); err != nil {
+				return err
+			}
+		}
+		publishedSet := make(map[string]struct{}, len(published))
+		for _, commit := range published {
+			publishedSet[commit.commitID] = struct{}{}
+			patchset, ok := prehydrated[commit.patchsetID]
+			if !ok || patchset == nil {
+				return fmt.Errorf("rebuild derived indexes: missing hydrated patchset %s for commit %s", commit.patchsetID, commit.commitID)
+			}
+			if err := s.applyEntityHistoryWithAllocationsTx(ctx, tx, targetRef, commit.baseCommitID, commit.commitID, patchset.FileEdits, commit.committedAt, allocs, true); err != nil {
+				return err
+			}
+		}
+		if err := backfillCurrentEntitiesFromHeadTreeWithAllocsTx(ctx, tx, s, targetRef, currentCommitID, targetAccount, allocs, publishedSet); err != nil {
 			return err
 		}
-		if err := backfillCurrentEntitiesFromHeadTreeTx(ctx, tx, s, targetRef, currentCommitID); err != nil {
-			return err
+		if isAccountRef && targetAccountID != "" {
+			if err := verifyAccountRefDerivedIsolationTx(ctx, tx, targetRef, targetAccount, targetAccountID); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `
 			update outbox
@@ -580,11 +878,62 @@ func (s *ChangesetStore) RebuildDerivedIndexes(ctx context.Context, targetRef st
 	})
 }
 
+func verifyAccountRefDerivedIsolationTx(ctx context.Context, tx *sql.Tx, targetRef, accountSlug, accountID string) error {
+	root := "/" + accountSlug
+	prefix := likePrefixPattern(root)
+
+	var badChanged int
+	if err := tx.QueryRowContext(ctx, `
+		select count(*)
+		from commit_changed_paths
+		where target_ref = $1
+		  and path <> $2
+		  and path not like $3 escape '\'
+	`, targetRef, root, prefix).Scan(&badChanged); err != nil {
+		return err
+	}
+	if badChanged > 0 {
+		return fmt.Errorf("derived index isolation violation: %s has %d commit_changed_paths outside %s", targetRef, badChanged, root)
+	}
+
+	var badChanges int
+	if err := tx.QueryRowContext(ctx, `
+		select count(*)
+		from commit_entity_changes
+		where target_ref = $1
+		  and (account_id <> $2 or (path <> $3 and path not like $4 escape '\'))
+	`, targetRef, accountID, root, prefix).Scan(&badChanges); err != nil {
+		return err
+	}
+	if badChanges > 0 {
+		return fmt.Errorf("derived index isolation violation: %s has %d commit_entity_changes outside account %s", targetRef, badChanges, accountSlug)
+	}
+
+	var badCurrent int
+	if err := tx.QueryRowContext(ctx, `
+		select count(*)
+		from current_path_entities
+		where target_ref = $1
+		  and (account_id <> $2 or (path <> $3 and path not like $4 escape '\'))
+	`, targetRef, accountID, root, prefix).Scan(&badCurrent); err != nil {
+		return err
+	}
+	if badCurrent > 0 {
+		return fmt.Errorf("derived index isolation violation: %s has %d current_path_entities outside account %s", targetRef, badCurrent, accountSlug)
+	}
+	return nil
+}
+
 // backfillCurrentEntitiesFromHeadTreeTx fills in current_path_entities for
 // files and directories committed outside pending_publish (such as
 // PublishGitImportBatch and EnsureDirectories) so RebuildDerivedIndexes never
 // advances ref_materialized_heads with missing entries.
 func backfillCurrentEntitiesFromHeadTreeTx(ctx context.Context, tx *sql.Tx, s *ChangesetStore, targetRef, commitID string) error {
+	targetAccount, _ := storage.ParseAccountMainRef(targetRef)
+	return backfillCurrentEntitiesFromHeadTreeWithAllocsTx(ctx, tx, s, targetRef, commitID, targetAccount, nil, nil)
+}
+
+func backfillCurrentEntitiesFromHeadTreeWithAllocsTx(ctx context.Context, tx *sql.Tx, s *ChangesetStore, targetRef, commitID, targetAccount string, allocs *entityAllocationSet, publishedSet map[string]struct{}) error {
 	if s.trees == nil || commitID == "" {
 		return nil
 	}
@@ -599,10 +948,15 @@ func backfillCurrentEntitiesFromHeadTreeTx(ctx context.Context, tx *sql.Tx, s *C
 	if err != nil {
 		return err
 	}
-	return backfillCurrentEntitiesFromTreeTx(ctx, tx, s.trees, dialectForDB(s.db), targetRef, commitID, rootTreeID, committedAt)
+	return backfillCurrentEntitiesFromTreeWithAllocsTx(ctx, tx, s.trees, dialectForDB(s.db), targetRef, commitID, rootTreeID, committedAt, targetAccount, allocs, publishedSet)
 }
 
 func backfillCurrentEntitiesFromTreeTx(ctx context.Context, tx *sql.Tx, trees *treestore.Store, d sqldb.Dialect, targetRef, commitID, rootTreeID string, committedAt time.Time) error {
+	targetAccount, _ := storage.ParseAccountMainRef(targetRef)
+	return backfillCurrentEntitiesFromTreeWithAllocsTx(ctx, tx, trees, d, targetRef, commitID, rootTreeID, committedAt, targetAccount, nil, nil)
+}
+
+func backfillCurrentEntitiesFromTreeWithAllocsTx(ctx context.Context, tx *sql.Tx, trees *treestore.Store, d sqldb.Dialect, targetRef, commitID, rootTreeID string, committedAt time.Time, targetAccount string, allocs *entityAllocationSet, publishedSet map[string]struct{}) error {
 	if trees == nil || commitID == "" || rootTreeID == "" {
 		return nil
 	}
@@ -610,9 +964,14 @@ func backfillCurrentEntitiesFromTreeTx(ctx context.Context, tx *sql.Tx, trees *t
 	if err != nil {
 		return err
 	}
-	allPaths := make([]string, len(entries))
-	for i, e := range entries {
-		allPaths[i] = e.Path
+	allPaths := make([]string, 0, len(entries))
+	headPaths := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if targetAccount != "" && !pathBelongsToAccount(e.Path, targetAccount) {
+			continue
+		}
+		allPaths = append(allPaths, e.Path)
+		headPaths[e.Path] = struct{}{}
 	}
 	accountIDs, err := loadAccountIDsByPathTx(ctx, tx, allPaths)
 	if err != nil {
@@ -620,26 +979,59 @@ func backfillCurrentEntitiesFromTreeTx(ctx context.Context, tx *sql.Tx, trees *t
 	}
 	now := time.Now().UTC()
 	d = dialectOrDefault(d)
-	return sqldb.ChunkSlice(entries, 500, func(chunk []treestore.TreeEntry) error {
+	commitTimeCache := map[string]time.Time{}
+	if err := sqldb.ChunkSlice(entries, 500, func(chunk []treestore.TreeEntry) error {
 		type resolvedRow struct {
-			accountID string
-			entityID  string
-			path      string
-			kind      string
-			hash      sql.NullString
-			mode      sql.NullInt32
+			accountID       string
+			entityID        string
+			createdCommitID string
+			path            string
+			kind            string
+			hash            sql.NullString
+			mode            sql.NullInt32
+			parentAccountID string
+			parentEntityID  string
+			parentCutoffAt  *time.Time
+			restoreDirAdd   bool
 		}
 		resolved := make([]resolvedRow, 0, len(chunk))
 		for _, e := range chunk {
+			if targetAccount != "" && !pathBelongsToAccount(e.Path, targetAccount) {
+				continue
+			}
 			accountID := accountIDs[accountSlugFromPath(e.Path)]
 			if accountID == "" {
 				continue
 			}
+			entityID := importEntityID(e.Kind, e.Path)
+			createdCommit := commitID
+			var parentAcct, parentEnt string
+			var parentCutoff *time.Time
+			restoreDirAdd := false
+			if alloc, ok := allocs.lookup(accountID, "", e.Path, e.Kind); ok {
+				entityID = alloc.EntityID
+				if alloc.CommitID != "" {
+					createdCommit = alloc.CommitID
+					if e.Kind == "directory" {
+						if _, isPub := publishedSet[alloc.CommitID]; !isPub {
+							restoreDirAdd = true
+						}
+					}
+				}
+				parentAcct = alloc.ParentAccountID
+				parentEnt = alloc.ParentEntityID
+				parentCutoff = cloneTimePtr(alloc.ParentCutoffAt)
+			}
 			r := resolvedRow{
-				accountID: accountID,
-				entityID:  importEntityID(e.Kind, e.Path),
-				path:      e.Path,
-				kind:      e.Kind,
+				accountID:       accountID,
+				entityID:        entityID,
+				createdCommitID: createdCommit,
+				path:            e.Path,
+				kind:            e.Kind,
+				parentAccountID: parentAcct,
+				parentEntityID:  parentEnt,
+				parentCutoffAt:  parentCutoff,
+				restoreDirAdd:   restoreDirAdd,
 			}
 			if e.Kind == "file" && e.ContentHash != "" {
 				r.hash = sql.NullString{String: e.ContentHash, Valid: true}
@@ -654,28 +1046,101 @@ func backfillCurrentEntitiesFromTreeTx(ctx context.Context, tx *sql.Tx, trees *t
 		}
 		fsQ := d.UpsertDoNothingSQL(
 			"fs_entities",
-			[]string{"account_id", "entity_id", "kind", "created_commit_id", "created_at"},
+			[]string{"account_id", "entity_id", "kind", "created_commit_id", "parent_account_id", "parent_entity_id", "parent_cutoff_at", "created_at"},
 			[]string{"account_id", "entity_id"},
 			len(resolved),
 		)
-		fsArgs := make([]any, 0, len(resolved)*5)
+		fsArgs := make([]any, 0, len(resolved)*8)
 		for _, r := range resolved {
-			fsArgs = append(fsArgs, r.accountID, r.entityID, r.kind, commitID, committedAt)
+			var cutoff any
+			if r.parentCutoffAt != nil {
+				cutoff = r.parentCutoffAt.UTC()
+			}
+			fsArgs = append(fsArgs, r.accountID, r.entityID, r.kind, r.createdCommitID, nullString(r.parentAccountID), nullString(r.parentEntityID), cutoff, committedAt)
 		}
 		if _, err := tx.ExecContext(ctx, fsQ, fsArgs...); err != nil {
 			return err
 		}
-		cpeQ := d.UpsertDoNothingSQL(
+		// Preserve entity identity (account_id, entity_id, kind) restored from
+		// baseline/replay while keeping content_hash and mode synchronized with
+		// the authoritative head tree (including post-fork Git import updates).
+		cpeQ := d.UpsertDoUpdateSQL(
 			"current_path_entities",
 			[]string{"target_ref", "path", "account_id", "entity_id", "kind", "content_hash", "mode", "updated_at"},
 			[]string{"target_ref", "path"},
+			[]string{"content_hash", "mode", "updated_at"},
 			len(resolved),
 		)
 		cpeArgs := make([]any, 0, len(resolved)*8)
 		for _, r := range resolved {
 			cpeArgs = append(cpeArgs, targetRef, r.path, r.accountID, r.entityID, r.kind, r.hash, r.mode, now)
 		}
-		_, err := tx.ExecContext(ctx, cpeQ, cpeArgs...)
+		if _, err := tx.ExecContext(ctx, cpeQ, cpeArgs...); err != nil {
+			return err
+		}
+		for _, r := range resolved {
+			if !r.restoreDirAdd || r.createdCommitID == "" {
+				continue
+			}
+			ct, ok := commitTimeCache[r.createdCommitID]
+			if !ok {
+				if err := tx.QueryRowContext(ctx, `select created_at from commits where id = $1`, r.createdCommitID).Scan(&ct); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						ct = committedAt
+					} else {
+						return err
+					}
+				}
+				commitTimeCache[r.createdCommitID] = ct.UTC()
+			}
+			if err := insertEntityChangeTx(ctx, tx, d, targetRef, r.createdCommitID, entityChange{
+				Entity: pathEntity{
+					Path:      r.path,
+					AccountID: r.accountID,
+					EntityID:  r.entityID,
+					Kind:      r.kind,
+				},
+				Path:       r.path,
+				ChangeKind: "added",
+				Source:     "explicit",
+				Confidence: 100,
+			}, commitTimeCache[r.createdCommitID]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// Remove stale current_path_entities rows that are no longer present in the
+	// head tree (e.g., paths deleted by a post-fork incremental Git import).
+	existingPaths, err := querySlice(ctx, tx, scanString, `
+		select path
+		from current_path_entities
+		where target_ref = $1
+	`, targetRef)
+	if err != nil {
+		return err
+	}
+	var stalePaths []string
+	for _, p := range existingPaths {
+		if targetAccount != "" && !pathBelongsToAccount(p, targetAccount) {
+			continue
+		}
+		if _, ok := headPaths[p]; !ok {
+			stalePaths = append(stalePaths, p)
+		}
+	}
+	if len(stalePaths) == 0 {
+		return nil
+	}
+	return sqldb.ChunkSlice(stalePaths, 500, func(chunk []string) error {
+		inSQL, inArgs := inClauseStrings(2, chunk)
+		args := append([]any{targetRef}, inArgs...)
+		_, err := tx.ExecContext(ctx, `
+			delete from current_path_entities
+			where target_ref = $1 and path in (`+inSQL+`)
+		`, args...)
 		return err
 	})
 }
@@ -746,7 +1211,26 @@ func lockTargetOutboxRowsTx(ctx context.Context, tx *sql.Tx, targetRef string) e
 	return rows.Err()
 }
 
-func deleteOrphanEntitiesTx(ctx context.Context, tx *sql.Tx) error {
+func deleteOrphanEntitiesTx(ctx context.Context, tx *sql.Tx, accountIDFilter string) error {
+	if accountIDFilter != "" {
+		_, err := tx.ExecContext(ctx, `
+			delete from fs_entities
+			where account_id = $1
+			  and not exists (
+					select 1
+					from current_path_entities cpe
+					where cpe.account_id = fs_entities.account_id
+					  and cpe.entity_id = fs_entities.entity_id
+				)
+			  and not exists (
+					select 1
+					from commit_entity_changes cec
+					where cec.account_id = fs_entities.account_id
+					  and cec.entity_id = fs_entities.entity_id
+				)
+		`, accountIDFilter)
+		return err
+	}
 	_, err := tx.ExecContext(ctx, `
 		delete from fs_entities
 		where not exists (
@@ -772,148 +1256,41 @@ type reachableCommit struct {
 	createdAt    time.Time
 }
 
-// walkReachableCommitsTx traverses the commit graph reachable from targetRef in
-// Go rather than using PostgreSQL-only recursive array CTEs and LATERAL JSONB
-// unnesting.
-func walkReachableCommitsTx(ctx context.Context, tx *sql.Tx, targetRef string) ([]reachableCommit, error) {
-	var headID string
-	err := tx.QueryRowContext(ctx, `select commit_id from refs where name = $1`, targetRef).Scan(&headID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+func rebuildCommitChangedPathsFromCommitsTx(ctx context.Context, tx *sql.Tx, d sqldb.Dialect, targetRef, targetAccount string, commits []reachableCommit) error {
+	type ccpRow struct {
+		commitID    string
+		path        string
+		committedAt time.Time
 	}
-	if err != nil {
-		return nil, err
-	}
-	visited := map[string]bool{headID: true}
-	frontier := []string{headID}
-	var out []reachableCommit
-	const batchSize = 512
-	for len(frontier) > 0 {
-		end := min(len(frontier), batchSize)
-		batch := frontier[:end]
-		frontier = frontier[end:]
-
-		inSQL, args := inClauseStrings(1, batch)
-		rows, err := tx.QueryContext(ctx, `
-			select id, parent_ids, changed_paths, created_at
-			from commits
-			where id in (`+inSQL+`)
-		`, args...)
-		if err != nil {
-			return nil, err
-		}
-		var loaded []reachableCommit
-		for rows.Next() {
-			var c reachableCommit
-			var parentRaw, changedRaw []byte
-			if err := rows.Scan(&c.id, &parentRaw, &changedRaw, &c.createdAt); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if err := decodeJSON(parentRaw, &c.parentIDs); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if err := decodeJSON(changedRaw, &c.changedPaths); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			loaded = append(loaded, c)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		for _, c := range loaded {
-			out = append(out, c)
-			for _, p := range c.parentIDs {
-				if p != "" && !visited[p] {
-					visited[p] = true
-					frontier = append(frontier, p)
-				}
-			}
-		}
-	}
-	return out, nil
-}
-
-func rebuildCommitChangedPathsTx(ctx context.Context, tx *sql.Tx, d sqldb.Dialect, targetRef string) error {
-	commits, err := walkReachableCommitsTx(ctx, tx, targetRef)
-	if err != nil {
-		return err
-	}
+	var rows []ccpRow
 	for _, c := range commits {
-		if err := insertCommitChangedPathsTx(ctx, tx, d, targetRef, c.id, c.changedPaths, c.createdAt); err != nil {
-			return err
+		for _, p := range c.changedPaths {
+			if targetAccount != "" && !pathBelongsToAccount(p, targetAccount) {
+				continue
+			}
+			rows = append(rows, ccpRow{
+				commitID:    c.id,
+				path:        p,
+				committedAt: c.createdAt,
+			})
 		}
 	}
-	return nil
-}
-
-func rebuildEntityHistoryTx(ctx context.Context, tx *sql.Tx, s *ChangesetStore, targetRef string) error {
-	reachable, err := walkReachableCommitsTx(ctx, tx, targetRef)
-	if err != nil {
-		return err
-	}
-	if len(reachable) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
-	commitIDs := make([]string, 0, len(reachable))
-	for _, c := range reachable {
-		commitIDs = append(commitIDs, c.id)
-	}
-	type publishedCommit struct {
-		baseCommitID string
-		commitID     string
-		patchsetID   string
-		committedAt  time.Time
-		sequence     int64
-	}
-	var commits []publishedCommit
-	if err := sqldb.ChunkSlice(commitIDs, 1000, func(chunk []string) error {
-		inSQL, inArgs := inClauseStrings(2, chunk)
-		args := append([]any{targetRef}, inArgs...)
-		rows, err := tx.QueryContext(ctx, `
-			select pending.base_ref_commit_id, pending.commit_id, pending.patchset_id, c.created_at, pending.sequence
-			from pending_publish pending
-			join commits c on c.id = pending.commit_id
-			where pending.target_ref = $1
-			  and pending.status = 'published'
-			  and pending.commit_id in (`+inSQL+`)
-			order by c.created_at, pending.sequence
-		`, args...)
-		if err != nil {
-			return err
+	d = dialectOrDefault(d)
+	return sqldb.ChunkSlice(rows, 1000, func(chunk []ccpRow) error {
+		q := d.UpsertDoNothingSQL(
+			"commit_changed_paths",
+			[]string{"target_ref", "commit_id", "path", "committed_at"},
+			nil,
+			len(chunk),
+		)
+		args := make([]any, 0, len(chunk)*4)
+		for _, r := range chunk {
+			args = append(args, targetRef, r.commitID, r.path, r.committedAt)
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var commit publishedCommit
-			if err := rows.Scan(&commit.baseCommitID, &commit.commitID, &commit.patchsetID, &commit.committedAt, &commit.sequence); err != nil {
-				return err
-			}
-			commits = append(commits, commit)
-		}
-		return rows.Err()
-	}); err != nil {
+		_, err := tx.ExecContext(ctx, q, args...)
 		return err
-	}
-	sort.Slice(commits, func(i, j int) bool {
-		if commits[i].committedAt.Equal(commits[j].committedAt) {
-			return commits[i].sequence < commits[j].sequence
-		}
-		return commits[i].committedAt.Before(commits[j].committedAt)
 	})
-	for _, commit := range commits {
-		patchset, err := getPatchsetTx(ctx, tx, commit.patchsetID)
-		if err != nil {
-			return err
-		}
-		if err := s.applyEntityHistoryTx(ctx, tx, targetRef, commit.baseCommitID, commit.commitID, patchset.FileEdits, commit.committedAt); err != nil {
-			return err
-		}
-	}
-	return nil
 }

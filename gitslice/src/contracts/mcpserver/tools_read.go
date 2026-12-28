@@ -34,7 +34,7 @@ func (b *Backend) readFile(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
-	commit, err := b.head(ctx)
+	commit, err := b.head(ctx, s.Ref)
 	if err != nil {
 		return nil, err
 	}
@@ -93,7 +93,7 @@ func (b *Backend) listDirectory(ctx context.Context, raw json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	commit, err := b.head(ctx)
+	commit, err := b.head(ctx, s.Ref)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +196,7 @@ func (b *Backend) search(ctx context.Context, raw json.RawMessage) (any, error) 
 		}
 		roots = []string{p}
 	}
-	commit, err := b.head(ctx)
+	commit, err := b.head(ctx, s.Ref)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +268,7 @@ func (b *Backend) Contents(ctx context.Context, s Slice, commit string, entries 
 	var missingEntries []*corev1.TreeEntry
 	for _, entry := range entries {
 		hash := entry.GetContentHash()
-		if hash != "" && b.deps.Cache != nil && b.deps.Cache.Exists(hash) && b.deps.ReadCached != nil {
+		if hash != "" && b.deps.HasCached != nil && b.deps.HasCached(hash) && b.deps.ReadCached != nil {
 			data, ok, err := b.deps.ReadCached(hash)
 			if err != nil {
 				return nil, err

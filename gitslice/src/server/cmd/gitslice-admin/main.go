@@ -18,11 +18,14 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"gitslice.io/gitslice/contracts/model"
 	"gitslice.io/gitslice/core/objectstore/filesystem"
 	"gitslice.io/gitslice/core/treestore"
+	"gitslice.io/gitslice/server/internal/automations"
+	"gitslice.io/gitslice/server/internal/projector"
 	_ "gitslice.io/gitslice/server/postgres"
 	"gitslice.io/gitslice/server/service"
 	"gitslice.io/gitslice/server/storage"
@@ -124,8 +127,177 @@ func newRootCommand(stdout, stderr io.Writer, jsonMode *bool) *cobra.Command {
 		},
 	}
 
-	root.AddCommand(rebuildCmd, gcCmd, migrateManifestsCmd)
+	compactBatchSize := 100
+	compactLogsCmd := &cobra.Command{
+		Use:     "compact-logs",
+		Aliases: []string{"compact-storage"},
+		Short:   "Archive completed logs, blame snapshots, patchset payloads, and automation blobs to object storage and prune old SQL queue rows",
+		Args:    cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runAdminCompactLogs(cmd.Context(), stdout, *jsonMode, compactBatchSize)
+		},
+	}
+	compactLogsCmd.Flags().IntVar(&compactBatchSize, "batch-size", compactBatchSize, "number of runs/rows to compact per batch")
+
+	projectCmd := &cobra.Command{
+		Use:   "project",
+		Short: "Inspect and reconcile commit-watermark FileProjectors",
+	}
+	var projStatusName string
+	projectStatusCmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show projector_checkpoints watermarks and last errors",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runAdminProjectStatus(cmd.Context(), stdout, *jsonMode, projStatusName)
+		},
+	}
+	projectStatusCmd.Flags().StringVar(&projStatusName, "projector", "", "filter to one projector name (default: all)")
+
+	var projRecName, projRecRef string
+	projectReconcileCmd := &cobra.Command{
+		Use:   "reconcile",
+		Short: "Force full head-tree reconciliation for registered FileProjectors",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runAdminProjectReconcile(cmd.Context(), stdout, *jsonMode, projRecName, projRecRef)
+		},
+	}
+	projectReconcileCmd.Flags().StringVar(&projRecName, "projector", "", "reconcile only this projector name (default: all)")
+	projectReconcileCmd.Flags().StringVar(&projRecRef, "ref", "", "reconcile only this ref (default: all active refs)")
+	projectCmd.AddCommand(projectStatusCmd, projectReconcileCmd)
+
+	root.AddCommand(rebuildCmd, gcCmd, migrateManifestsCmd, compactLogsCmd, projectCmd)
 	return root
+}
+
+func runAdminProjectStatus(ctx context.Context, stdout io.Writer, jsonOutput bool, projectorName string) error {
+	db, _, err := openAdminStores(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	cps, err := db.Projectors().ListProjectorCheckpoints(ctx, projectorName)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"checkpoints": cps})
+	}
+	if len(cps) == 0 {
+		fmt.Fprintln(stdout, "no projector checkpoints recorded")
+		return nil
+	}
+	for _, cp := range cps {
+		line := fmt.Sprintf("%s  ref=%s  v%d  commit=%s  updated=%s",
+			cp.ProjectorName, cp.Ref, cp.SchemaVersion, cp.LastCommitID, cp.UpdatedAt.UTC().Format(time.RFC3339))
+		if cp.LastError != "" {
+			line += "  error=" + cp.LastError
+		}
+		fmt.Fprintln(stdout, line)
+	}
+	return nil
+}
+
+func runAdminProjectReconcile(ctx context.Context, stdout io.Writer, jsonOutput bool, projectorName, targetRef string) error {
+	db, objectStore, err := openAdminStores(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	autoEngine := automations.NewEngine(automations.Stores{
+		Auth:        db.Auth(),
+		Slices:      db.Slices(),
+		Repository:  db.Repository(),
+		Automations: db.Automations(),
+	}, automations.Options{Tree: service.TreeFiles{Repository: db.Repository(), Objects: objectStore}})
+	runner := projector.NewRunner(projector.Config{
+		Repo:        db.Repository(),
+		Checkpoints: db.Projectors(),
+	})
+	runner.Register(&service.SliceManifestProjector{
+		Auth:       db.Auth(),
+		Repository: db.Repository(),
+		Slices:     db.Slices(),
+		Objects:    objectStore,
+		Mirrors:    db.GitMirrors(),
+	})
+	runner.Register(autoEngine.NewTriggerProjector())
+	stats, err := runner.Reconcile(ctx, projectorName, targetRef)
+	if err != nil {
+		return err
+	}
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(stats)
+	}
+	fmt.Fprintf(stdout, "reconciled %d ref(s): %d projector pass(es) (%d full), %d checkpoint(s) updated, %d error(s)\n",
+		stats.RefsScanned, stats.ProjectorsRun, stats.FullReconciles, stats.CheckpointsMoved, stats.Errors)
+	return nil
+}
+
+func runAdminCompactLogs(ctx context.Context, stdout io.Writer, jsonOutput bool, batchSize int) error {
+	db, objectStore, err := openAdminStores(ctx)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	archiver, hasArchiver := db.(storage.LogArchiver)
+	maintainer, hasMaintainer := db.(storage.SQLStorageMaintainer)
+	if !hasArchiver && !hasMaintainer {
+		return adminError{
+			Code:    "unsupported_backend",
+			Message: "database backend does not support storage compaction",
+		}
+	}
+	if hasArchiver {
+		archiver.SetLogObjectStore(objectStore)
+	}
+	now := time.Now().UTC()
+	outboxBefore := now.Add(-storage.DefaultProcessedOutboxRetention)
+	pendingBefore := now.Add(-storage.DefaultFinishedPendingPublishRetention)
+	var totalLogs storage.LogCompactionStats
+	var totalSQL storage.SQLCompactionStats
+	for {
+		var work int64
+		if hasArchiver {
+			stats, err := archiver.CompactRunLogs(ctx, batchSize)
+			totalLogs.Add(stats)
+			work += int64(stats.TotalRunsCompacted())
+			if err != nil {
+				return err
+			}
+		}
+		if hasMaintainer {
+			sqlStats, err := maintainer.CompactSQLStorage(ctx, batchSize, outboxBefore, pendingBefore)
+			totalSQL.Add(sqlStats)
+			work += sqlStats.TotalItemsProcessed()
+			if err != nil {
+				return err
+			}
+		}
+		if work == 0 {
+			break
+		}
+	}
+	if jsonOutput {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"logs": totalLogs,
+			"sql":  totalSQL,
+		})
+	}
+	fmt.Fprintf(stdout, "compacted %d check run(s) (%d log rows deleted), %d automation run(s) (%d log rows deleted), %d blame snapshot(s), %d patchset(s), %d automation spec(s), %d automation data blob(s); pruned %d outbox row(s) and %d pending_publish row(s)\n",
+		totalLogs.CheckRunsCompacted, totalLogs.CheckLogRowsDeleted,
+		totalLogs.AutomationRunsCompacted, totalLogs.AutomationLogRowsDeleted,
+		totalSQL.BlameSnapshotsOffloaded, totalSQL.PatchsetsOffloaded,
+		totalSQL.AutomationSpecsOffloaded, totalSQL.AutomationDataOffloaded,
+		totalSQL.OutboxRowsDeleted, totalSQL.PendingPublishRowsDeleted)
+	return nil
 }
 
 func runAdminMigrateSliceManifests(ctx context.Context, stdout io.Writer, jsonOutput bool) error {
@@ -215,6 +387,9 @@ func openAdminStores(ctx context.Context) (storage.Backend, *filesystem.Store, e
 		return nil, nil, err
 	}
 	db.SetTreeStore(treestore.New(objectStore))
+	if archiver, ok := db.(storage.LogArchiver); ok {
+		archiver.SetLogObjectStore(objectStore)
+	}
 	return db, objectStore, nil
 }
 

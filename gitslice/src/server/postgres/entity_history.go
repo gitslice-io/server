@@ -33,11 +33,17 @@ type entityChange struct {
 }
 
 func (s *ChangesetStore) applyEntityHistoryTx(ctx context.Context, tx *sql.Tx, targetRef, baseCommitID, commitID string, edits []*corev1.FileEdit, committedAt time.Time) error {
+	return s.applyEntityHistoryWithAllocationsTx(ctx, tx, targetRef, baseCommitID, commitID, edits, committedAt, nil, false)
+}
+
+func (s *ChangesetStore) applyEntityHistoryWithAllocationsTx(ctx context.Context, tx *sql.Tx, targetRef, baseCommitID, commitID string, edits []*corev1.FileEdit, committedAt time.Time, allocs *entityAllocationSet, deterministic bool) error {
 	stage, err := s.newEntityHistoryStageTx(ctx, tx, targetRef, baseCommitID, edits)
 	if err != nil {
 		return err
 	}
-	inferredMoves, err := s.inferExactMovesTx(ctx, tx, stage, edits)
+	stage.allocs = allocs
+	stage.deterministic = deterministic
+	inferredMoves, err := s.inferMovesTx(ctx, tx, stage, edits)
 	if err != nil {
 		return err
 	}
@@ -46,9 +52,13 @@ func (s *ChangesetStore) applyEntityHistoryTx(ctx context.Context, tx *sql.Tx, t
 	for _, move := range inferredMoves {
 		matchedOld[move.OldPath] = struct{}{}
 		matchedNew[move.Path] = struct{}{}
-		if err := stage.moveEntity(ctx, tx, move.Entity, move.OldPath, move.Path, commitID, committedAt, "exact_content_match", move.ContentHash, move.Mode); err != nil {
+		if err := stage.moveEntity(ctx, tx, move.Entity, move.OldPath, move.Path, commitID, committedAt, move.Source, move.Confidence, move.ContentHash, move.Mode); err != nil {
 			return err
 		}
+	}
+	inferredCopies, err := s.inferExactCopiesTx(ctx, tx, stage, edits, matchedOld, matchedNew)
+	if err != nil {
+		return err
 	}
 	for _, edit := range edits {
 		switch edit.Op {
@@ -60,13 +70,12 @@ func (s *ChangesetStore) applyEntityHistoryTx(ctx context.Context, tx *sql.Tx, t
 			if entity == nil {
 				return ErrConflict
 			}
-			if err := stage.moveEntity(ctx, tx, *entity, edit.OldPath, edit.Path, commitID, committedAt, "explicit", entity.ContentHash, entity.Mode); err != nil {
+			if err := stage.moveEntity(ctx, tx, *entity, edit.OldPath, edit.Path, commitID, committedAt, "explicit", 100, entity.ContentHash, entity.Mode); err != nil {
 				return err
 			}
 		case "copy":
-			// The copy is a new entity, added from the source, and so is every
-			// path under a copied folder: the flat index serves reads at the
-			// head, so it holds them all.
+			// The copy is a new entity linked back to the source entity at
+			// committedAt, and so is every path under a copied folder.
 			source, err := stage.ensurePathEntity(ctx, tx, edit.OldPath)
 			if err != nil {
 				return err
@@ -81,17 +90,15 @@ func (s *ChangesetStore) applyEntityHistoryTx(ctx context.Context, tx *sql.Tx, t
 			if err := stage.flushPathState(ctx, tx); err != nil {
 				return err
 			}
-			if err := copyCurrentPathEntitiesTx(ctx, tx, dialectForDB(s.db), stage.targetRef, edit.OldPath, edit.Path, accountID, commitID); err != nil {
+			if err := copyCurrentPathEntitiesWithAllocationsTx(ctx, tx, dialectForDB(s.db), stage.targetRef, edit.OldPath, edit.Path, accountID, commitID, committedAt, stage.allocs, stage.deterministic); err != nil {
 				return err
 			}
 			if err := stage.reloadCurrentPathEntities(ctx, tx); err != nil {
 				return err
 			}
-			created, ok := stage.current[edit.Path]
-			if !ok {
+			if _, ok := stage.current[edit.Path]; !ok {
 				return ErrConflict
 			}
-			stage.insertEntityChange(entityChange{Entity: created, Path: edit.Path, OldPath: edit.OldPath, ChangeKind: "added", Source: "copy", Confidence: 100, ContentHash: created.ContentHash, Mode: created.Mode})
 		case "mkdir":
 			entity, err := stage.ensurePathEntity(ctx, tx, edit.Path)
 			if err != nil {
@@ -131,21 +138,34 @@ func (s *ChangesetStore) applyEntityHistoryTx(ctx context.Context, tx *sql.Tx, t
 				return err
 			}
 			changeKind := "modified"
+			source := "explicit"
+			oldPath := ""
 			var current pathEntity
 			if entity == nil {
 				changeKind = "added"
-				created, err := stage.createEntity(ctx, tx, commitID, edit.Path, "file", edit.ContentHash, edit.Mode)
-				if err != nil {
-					return err
+				if cp, ok := inferredCopies[edit.Path]; ok {
+					cutoff := committedAt.UTC()
+					created, err := stage.createEntityWithParent(ctx, tx, commitID, edit.Path, "file", edit.ContentHash, edit.Mode, cp.SourceEntity.AccountID, cp.SourceEntity.EntityID, &cutoff)
+					if err != nil {
+						return err
+					}
+					current = *created
+					source = "exact_copy_match"
+					oldPath = cp.SourcePath
+				} else {
+					created, err := stage.createEntity(ctx, tx, commitID, edit.Path, "file", edit.ContentHash, edit.Mode)
+					if err != nil {
+						return err
+					}
+					current = *created
 				}
-				current = *created
 			} else {
 				current = *entity
 				current.ContentHash = edit.ContentHash
 				current.Mode = edit.Mode
 			}
 			stage.upsertCurrentPathEntity(current)
-			stage.insertEntityChange(entityChange{Entity: current, Path: edit.Path, ChangeKind: changeKind, Source: "explicit", Confidence: 100, ContentHash: edit.ContentHash, Mode: edit.Mode})
+			stage.insertEntityChange(entityChange{Entity: current, Path: edit.Path, OldPath: oldPath, ChangeKind: changeKind, Source: source, Confidence: 100, ContentHash: edit.ContentHash, Mode: edit.Mode})
 		}
 	}
 	return stage.flush(ctx, tx, commitID, committedAt)
@@ -158,6 +178,7 @@ type entityHistoryStage struct {
 	paths        []string
 
 	current       map[string]pathEntity
+	missingPaths  map[string]struct{}
 	dirtyUpserts  map[string]pathEntity
 	dirtyDeletes  map[string]struct{}
 	created       []stagedEntityCreation
@@ -165,11 +186,16 @@ type entityHistoryStage struct {
 	changes       []entityChange
 	accountIDs    map[string]string
 	accountsReady bool
+	allocs        *entityAllocationSet
+	deterministic bool
 }
 
 type stagedEntityCreation struct {
 	entity          pathEntity
 	createdCommitID string
+	parentAccountID string
+	parentEntityID  string
+	parentCutoffAt  *time.Time
 }
 
 type stagedEntityDeletion struct {
@@ -189,6 +215,7 @@ func (s *ChangesetStore) newEntityHistoryStageTx(ctx context.Context, tx *sql.Tx
 		baseCommitID: baseCommitID,
 		paths:        paths,
 		current:      current,
+		missingPaths: map[string]struct{}{},
 		dirtyUpserts: map[string]pathEntity{},
 		dirtyDeletes: map[string]struct{}{},
 		accountIDs:   map[string]string{},
@@ -220,8 +247,12 @@ func (stage *entityHistoryStage) ensurePathEntity(ctx context.Context, tx *sql.T
 	if entity, ok := stage.current[p]; ok {
 		return &entity, nil
 	}
+	if _, missing := stage.missingPaths[p]; missing {
+		return nil, nil
+	}
 	entry, err := stage.store.repository.getEntryAtCommitTx(ctx, tx, stage.baseCommitID, p)
 	if errors.Is(err, ErrNotFound) {
+		stage.missingPaths[p] = struct{}{}
 		return nil, nil
 	}
 	if err != nil {
@@ -243,16 +274,38 @@ func (stage *entityHistoryStage) ensurePathEntity(ctx context.Context, tx *sql.T
 }
 
 func (stage *entityHistoryStage) createEntity(ctx context.Context, tx *sql.Tx, commitID, p, kind, contentHash string, mode uint32) (*pathEntity, error) {
+	return stage.createEntityWithParent(ctx, tx, commitID, p, kind, contentHash, mode, "", "", nil)
+}
+
+func (stage *entityHistoryStage) createEntityWithParent(ctx context.Context, tx *sql.Tx, commitID, p, kind, contentHash string, mode uint32, parentAccountID, parentEntityID string, parentCutoffAt *time.Time) (*pathEntity, error) {
 	accountID, err := stage.accountIDForPath(ctx, tx, p)
 	if err != nil {
 		return nil, err
 	}
-	entityID, err := objectid.RandomID("ent")
-	if err != nil {
-		return nil, err
+	var entityID string
+	if alloc, ok := stage.allocs.lookup(accountID, commitID, p, kind); ok {
+		entityID = alloc.EntityID
+		if parentEntityID == "" && alloc.ParentEntityID != "" {
+			parentAccountID = alloc.ParentAccountID
+			parentEntityID = alloc.ParentEntityID
+			parentCutoffAt = alloc.ParentCutoffAt
+		}
+	} else if stage.deterministic {
+		entityID = deterministicFallbackEntityID(accountID, commitID, p, kind)
+	} else {
+		entityID, err = objectid.RandomID("ent")
+		if err != nil {
+			return nil, err
+		}
 	}
 	entity := pathEntity{Path: p, AccountID: accountID, EntityID: entityID, Kind: kind, ContentHash: contentHash, Mode: mode}
-	stage.created = append(stage.created, stagedEntityCreation{entity: entity, createdCommitID: commitID})
+	stage.created = append(stage.created, stagedEntityCreation{
+		entity:          entity,
+		createdCommitID: commitID,
+		parentAccountID: parentAccountID,
+		parentEntityID:  parentEntityID,
+		parentCutoffAt:  cloneTimePtr(parentCutoffAt),
+	})
 	return &entity, nil
 }
 
@@ -279,6 +332,7 @@ func (stage *entityHistoryStage) accountIDForPath(ctx context.Context, tx *sql.T
 
 func (stage *entityHistoryStage) upsertCurrentPathEntity(entity pathEntity) {
 	stage.current[entity.Path] = entity
+	delete(stage.missingPaths, entity.Path)
 	stage.dirtyUpserts[entity.Path] = entity
 	delete(stage.dirtyDeletes, entity.Path)
 }
@@ -294,6 +348,7 @@ func (stage *entityHistoryStage) deleteCurrentPathEntity(ctx context.Context, tx
 		return stage.reloadCurrentPathEntities(ctx, tx)
 	}
 	delete(stage.current, p)
+	stage.missingPaths[p] = struct{}{}
 	delete(stage.dirtyUpserts, p)
 	stage.dirtyDeletes[p] = struct{}{}
 	return nil
@@ -316,13 +371,16 @@ func (stage *entityHistoryStage) moveCurrentPathEntity(ctx context.Context, tx *
 	return nil
 }
 
-func (stage *entityHistoryStage) moveEntity(ctx context.Context, tx *sql.Tx, entity pathEntity, oldPath, newPath, commitID string, committedAt time.Time, source, contentHash string, mode uint32) error {
+func (stage *entityHistoryStage) moveEntity(ctx context.Context, tx *sql.Tx, entity pathEntity, oldPath, newPath, commitID string, committedAt time.Time, source string, confidence int, contentHash string, mode uint32) error {
 	entity.Path = newPath
 	if contentHash != "" {
 		entity.ContentHash = contentHash
 	}
 	if mode != 0 {
 		entity.Mode = mode
+	}
+	if confidence <= 0 {
+		confidence = 100
 	}
 	if err := stage.moveCurrentPathEntity(ctx, tx, oldPath, newPath, entity); err != nil {
 		return err
@@ -333,7 +391,7 @@ func (stage *entityHistoryStage) moveEntity(ctx context.Context, tx *sql.Tx, ent
 		OldPath:     oldPath,
 		ChangeKind:  "moved",
 		Source:      source,
-		Confidence:  100,
+		Confidence:  confidence,
 		ContentHash: entity.ContentHash,
 		Mode:        entity.Mode,
 	})
@@ -354,6 +412,7 @@ func (stage *entityHistoryStage) reloadCurrentPathEntities(ctx context.Context, 
 		return err
 	}
 	stage.current = current
+	stage.missingPaths = map[string]struct{}{}
 	stage.dirtyUpserts = map[string]pathEntity{}
 	stage.dirtyDeletes = map[string]struct{}{}
 	return nil
@@ -373,6 +432,27 @@ func (stage *entityHistoryStage) flushPathState(ctx context.Context, tx *sql.Tx)
 	d := dialectForDB(stage.store.db)
 	if err := insertFSEntitiesTx(ctx, tx, d, stage.created); err != nil {
 		return err
+	}
+	if len(stage.created) > 0 {
+		allocs := make([]entityAllocationRecord, 0, len(stage.created))
+		for _, item := range stage.created {
+			if item.createdCommitID == "" {
+				continue
+			}
+			allocs = append(allocs, entityAllocationRecord{
+				AccountID:       item.entity.AccountID,
+				CommitID:        item.createdCommitID,
+				Path:            item.entity.Path,
+				Kind:            item.entity.Kind,
+				EntityID:        item.entity.EntityID,
+				ParentAccountID: item.parentAccountID,
+				ParentEntityID:  item.parentEntityID,
+				ParentCutoffAt:  cloneTimePtr(item.parentCutoffAt),
+			})
+		}
+		if err := recordEntityAllocationsTx(ctx, tx, d, allocs); err != nil {
+			return err
+		}
 	}
 	stage.created = nil
 	if err := upsertCurrentPathEntitiesTx(ctx, tx, d, stage.targetRef, pathEntitiesFromMap(stage.dirtyUpserts)); err != nil {

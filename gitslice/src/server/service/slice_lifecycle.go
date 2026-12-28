@@ -43,6 +43,7 @@ func (s *SliceService) RenameSlice(ctx context.Context, req *corev1.RenameSliceR
 		return nil, grpcError(err)
 	}
 	s.moveSliceManifest(ctx, subjectID, current.GetRef().GetAccount(), current.GetRef().GetSlice(), renamed)
+	s.notifyMirrorInbox(ctx, current.GetRef().GetAccount())
 	return renamed, nil
 }
 
@@ -70,6 +71,7 @@ func (s *SliceService) SetSliceArchived(ctx context.Context, req *corev1.SetSlic
 	if err != nil {
 		return nil, grpcError(err)
 	}
+	s.notifyMirrorInbox(ctx, current.GetRef().GetAccount())
 	return updated, nil
 }
 
@@ -125,6 +127,31 @@ func (s *SliceService) SetSliceMergeOnSubmit(ctx context.Context, req *corev1.Se
 		return nil, err
 	}
 	updated, err := s.Slices.SetMergeOnSubmit(ctx, current.Id, req.Enabled)
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	return updated, nil
+}
+
+// SetSliceMergeQueueMode configures opt-in speculative path-disjoint auto-rebase
+// ("off" or "path_disjoint_auto_rebase") on a slice. Owners and admins may change it.
+func (s *SliceService) SetSliceMergeQueueMode(ctx context.Context, req *corev1.SetSliceMergeQueueModeRequest) (*corev1.Slice, error) {
+	subjectID, err := requireSubject(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ref, err := normalizeServiceSliceRef(req.Slice)
+	if err != nil {
+		return nil, err
+	}
+	current, err := s.Slices.Resolve(ctx, ref)
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	if err := authorizeSliceOwner(ctx, s.Auth, subjectID, current); err != nil {
+		return nil, err
+	}
+	updated, err := s.Slices.SetMergeQueueMode(ctx, current.Id, req.GetMode())
 	if err != nil {
 		return nil, grpcError(err)
 	}

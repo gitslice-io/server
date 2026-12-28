@@ -2,6 +2,7 @@ package storage
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"gitslice.io/gitslice/contracts/model"
@@ -13,6 +14,7 @@ const DefaultTargetRef = model.DefaultTargetRef
 var (
 	ErrAlreadyExists     = errors.New("already exists")
 	ErrConflict          = errors.New("conflict")
+	ErrAccountRefChanged = fmt.Errorf("%w: account default target ref changed", ErrConflict)
 	ErrInvalid           = model.ErrInvalid
 	ErrNotFound          = errors.New("not found")
 	ErrResourceExhausted = errors.New("resource exhausted")
@@ -219,6 +221,31 @@ type CreateDelegatedAgentResult struct {
 	Role           string
 }
 
+// EnrollAgentInput specifies parameters for directly enrolling an agent inside
+// an existing account without creating a separate personal account or claim flow.
+type EnrollAgentInput struct {
+	ActorID        string
+	Account        string
+	Name           string
+	DisplayName    string
+	Role           string
+	SliceIDs       []string
+	HasSliceScope  bool
+	WritePathGlobs []string
+	MaxChangesets  int32
+	ExpiresAt      time.Time
+}
+
+// EnrollAgentResult describes the newly enrolled account-owned agent and its initial API key.
+type EnrollAgentResult struct {
+	AgentSubjectID string
+	Username       string
+	Account        string
+	Role           string
+	Key            APIKey
+	Secret         string
+}
+
 type FileEntry struct {
 	Path        string
 	BlobID      string
@@ -283,6 +310,7 @@ type GitImportRecord struct {
 	ImportedCount       int
 	LastGitCommitID     string
 	FinalNativeCommitID string
+	UpdatedAt           time.Time
 }
 
 type GitImportedCommitRecord struct {
@@ -328,8 +356,9 @@ type GitImportPublishedCommit struct {
 }
 
 type HistoryEntityRef struct {
-	AccountID string
-	EntityID  string
+	AccountID         string
+	EntityID          string
+	BeforeCommittedAt *time.Time
 }
 
 type CurrentPathEntity struct {
@@ -341,17 +370,9 @@ type CurrentPathEntity struct {
 	Mode        uint32
 }
 
-// PathIntent records an advisory reservation on a canonical path or glob
-// pattern inside a slice (design/36 section 6).
-type PathIntent struct {
-	ID          string
-	SliceID     string
-	Account     string
-	Slice       string
-	SubjectID   string
-	Pattern     string
-	Message     string
-	ChangesetID string
-	ExpiresAt   time.Time
-	CreatedAt   time.Time
+// PatchsetConversationRecord stores the metadata row and content-addressed
+// object-store payload hash for an attached per-patchset conversation slice.
+type PatchsetConversationRecord struct {
+	Summary     *corev1.PatchsetConversationSummary
+	PayloadHash string
 }

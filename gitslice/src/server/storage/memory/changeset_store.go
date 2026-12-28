@@ -10,6 +10,7 @@ import (
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/storage"
+	"google.golang.org/protobuf/proto"
 )
 
 func (s *ChangesetStore) Create(ctx context.Context, subjectID string, req *corev1.CreateChangesetRequest) (*corev1.Changeset, error) {
@@ -39,6 +40,7 @@ func (s *ChangesetStore) Create(ctx context.Context, subjectID string, req *core
 	number := s.b.nextChangesetNumberLocked(sliceID)
 	ref := cloneSliceRef(req.AuthoringSlice)
 	attr := s.b.resolveAttributionLocked(ctx, subjectID)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	cs := &corev1.Changeset{
 		Id:             id,
 		AuthoringSlice: ref,
@@ -50,6 +52,8 @@ func (s *ChangesetStore) Create(ctx context.Context, subjectID string, req *core
 		Description:    description,
 		Number:         number,
 		Attribution:    attr.ToProto(),
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 	if req.StackId != "" {
 		if err := s.b.attachChangesetToStackLocked(cs, req.StackId, req.ParentChangesetId, req.ParentPatchsetId); err != nil {
@@ -74,6 +78,14 @@ func (s *ChangesetStore) Get(ctx context.Context, changesetID string) (*corev1.C
 		return nil, storage.ErrNotFound
 	}
 	out := cloneChangeset(cs)
+	for _, ps := range out.GetPatchsets() {
+		if ps == nil {
+			continue
+		}
+		if rec, ok := s.b.patchsetConversations[ps.GetId()]; ok && rec.Summary != nil {
+			ps.ConversationSummary = proto.Clone(rec.Summary).(*corev1.PatchsetConversationSummary)
+		}
+	}
 	storage.PopulateChangesetHandles(out)
 	return out, nil
 }
@@ -91,6 +103,9 @@ func (s *ChangesetStore) List(ctx context.Context, filter storage.ChangesetListF
 	var matched []*corev1.Changeset
 	for _, cs := range s.b.changesets {
 		if filter.Slice != nil && !sameSliceRef(cs.AuthoringSlice, filter.Slice) {
+			continue
+		}
+		if len(filter.Slices) > 0 && !matchesAnySliceRef(cs.AuthoringSlice, filter.Slices) {
 			continue
 		}
 		if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, cs.Status) {
@@ -241,9 +256,6 @@ func (s *ChangesetStore) AddPatchset(ctx context.Context, changesetID, expectedC
 		next.SubmitRequirements = submitRequirementsForMemorySlice(slice)
 	}
 	psAttr := s.b.resolveAttributionLocked(ctx, next.Author)
-	if psAttr.ConversationID == "" && strings.TrimSpace(next.AuthoringConversationId) != "" {
-		psAttr.ConversationID = strings.TrimSpace(next.AuthoringConversationId)
-	}
 	if next.Attribution != nil {
 		explicit := storage.ActorAttributionFromProto(next.Attribution)
 		if explicit.ActingSubjectID != "" {
@@ -256,6 +268,7 @@ func (s *ChangesetStore) AddPatchset(ctx context.Context, changesetID, expectedC
 	cs.CurrentPatchsetNumber = next.Number
 	cs.AffectedPaths = append([]string(nil), next.ChangedPaths...)
 	cs.SubmitBlockedReason = ""
+	cs.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	delete(s.b.submitBlockedCodes, cs.Id)
 	if cs.Attribution != nil && cs.Attribution.ActingSubjectId == psAttr.ActingSubjectID {
 		if cs.Attribution.DaemonId == "" && psAttr.DaemonID != "" {
@@ -455,6 +468,14 @@ func (s *ChangesetStore) UpdateInfo(ctx context.Context, changesetID string, tit
 	}
 	cs.Title, cs.Description = nextTitle, nextDescription
 	out := cloneChangeset(cs)
+	for _, ps := range out.GetPatchsets() {
+		if ps == nil {
+			continue
+		}
+		if rec, ok := s.b.patchsetConversations[ps.GetId()]; ok && rec.Summary != nil {
+			ps.ConversationSummary = proto.Clone(rec.Summary).(*corev1.PatchsetConversationSummary)
+		}
+	}
 	storage.PopulateChangesetHandles(out)
 	return out, nil
 }
@@ -480,6 +501,14 @@ func (s *ChangesetStore) AddCollaborator(ctx context.Context, changesetID, subje
 	}
 	cs.Collaborators, _ = storage.ApplyCollaboratorAddition(cs.Author, cs.Collaborators, subjectID)
 	out := cloneChangeset(cs)
+	for _, ps := range out.GetPatchsets() {
+		if ps == nil {
+			continue
+		}
+		if rec, ok := s.b.patchsetConversations[ps.GetId()]; ok && rec.Summary != nil {
+			ps.ConversationSummary = proto.Clone(rec.Summary).(*corev1.PatchsetConversationSummary)
+		}
+	}
 	storage.PopulateChangesetHandles(out)
 	return out, nil
 }
@@ -505,6 +534,14 @@ func (s *ChangesetStore) RemoveCollaborator(ctx context.Context, changesetID, su
 	}
 	cs.Collaborators = storage.ApplyCollaboratorRemoval(cs.Collaborators, subjectID)
 	out := cloneChangeset(cs)
+	for _, ps := range out.GetPatchsets() {
+		if ps == nil {
+			continue
+		}
+		if rec, ok := s.b.patchsetConversations[ps.GetId()]; ok && rec.Summary != nil {
+			ps.ConversationSummary = proto.Clone(rec.Summary).(*corev1.PatchsetConversationSummary)
+		}
+	}
 	storage.PopulateChangesetHandles(out)
 	return out, nil
 }
@@ -530,6 +567,14 @@ func (s *ChangesetStore) Handoff(ctx context.Context, changesetID, newAuthorSubj
 	}
 	cs.Author, cs.OriginalAuthor, cs.Collaborators, _ = storage.ApplyHandoff(cs.Author, cs.OriginalAuthor, cs.Collaborators, newAuthorSubjectID)
 	out := cloneChangeset(cs)
+	for _, ps := range out.GetPatchsets() {
+		if ps == nil {
+			continue
+		}
+		if rec, ok := s.b.patchsetConversations[ps.GetId()]; ok && rec.Summary != nil {
+			ps.ConversationSummary = proto.Clone(rec.Summary).(*corev1.PatchsetConversationSummary)
+		}
+	}
 	storage.PopulateChangesetHandles(out)
 	return out, nil
 }
@@ -555,7 +600,6 @@ func (s *ChangesetStore) Abandon(ctx context.Context, changesetID string) error 
 		}
 	}
 	cs.Status = "abandoned"
-	s.b.clearAbandonedPathIntentsLocked(cs)
 	if stack := s.b.stacks[strings.TrimSpace(cs.StackId)]; stack != nil {
 		s.b.refreshStackRootAndActiveLocked(stack, "")
 	}
@@ -587,11 +631,6 @@ func (s *ChangesetStore) MarkSubmittedFromExternal(ctx context.Context, changese
 	cs.Status = "submitted"
 	cs.CommitId = commitID
 	cs.SubmitBlockedReason = ""
-	var changedPaths []string
-	if ps := currentPatchset(cs); ps != nil {
-		changedPaths = ps.ChangedPaths
-	}
-	s.b.clearSubmittedPathIntentsLocked(cs, changedPaths)
 	if stack := s.b.stacks[strings.TrimSpace(cs.StackId)]; stack != nil {
 		s.b.refreshStackRootAndActiveLocked(stack, "")
 	}
@@ -640,4 +679,16 @@ func (s *ChangesetStore) ApprovalSubjects(ctx context.Context, changesetID, patc
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func matchesAnySliceRef(target *corev1.SliceRef, allowed []*corev1.SliceRef) bool {
+	if target == nil {
+		return false
+	}
+	for _, ref := range allowed {
+		if ref != nil && sameSliceRef(target, ref) {
+			return true
+		}
+	}
+	return false
 }

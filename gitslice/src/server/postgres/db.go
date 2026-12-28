@@ -11,6 +11,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	"gitslice.io/gitslice/core/objectstore"
 	"gitslice.io/gitslice/core/treestore"
 	"gitslice.io/gitslice/server/internal/sqldb"
 )
@@ -18,7 +19,7 @@ import (
 const (
 	defaultDBMaxOpenConns = 32
 	defaultDBMaxIdleConns = 16
-	publishPoolConns      = 2
+	publishPoolConns      = 4
 	maxPublishPoolConns   = 16
 )
 
@@ -51,13 +52,20 @@ type DB struct {
 	agents         *AgentStore
 	checks         *CheckStore
 	events         *EventStore
+	domainEvents   *DomainEventStore
 	automations    *AutomationStore
-	feedback       *FeedbackStore
+	issues         *IssueStore
+	releases       *ReleaseStore
+	codeIntel      *CodeIntelStore
 	notifications  *NotificationStore
+	caches         *CacheStore
+	projectors     *ProjectorStore
+	landQueue      *LandQueueStore
 	blames         *BlameStore
 	mirrors        *GitMirrorStore
 	packedObjects  *PackedObjectStore
 	leases         *LeaseStore
+	logObjects     objectstore.Store
 }
 
 func Open(ctx context.Context, databaseURL string) (*DB, error) {
@@ -98,8 +106,8 @@ func OpenWithDialectAndOptions(ctx context.Context, dialect sqldb.Dialect, datab
 	}
 	frontendConns := maxConns
 	var publishDB *sql.DB
-	if maxConns >= publishPoolConns*2 {
-		pubConns := min(max(publishPoolConns, maxConns/4), maxPublishPoolConns)
+	if maxConns >= 4 {
+		pubConns := min(max(publishPoolConns, maxConns*3/8), maxPublishPoolConns)
 		if pubConns > maxConns/2 {
 			pubConns = maxConns / 2
 		}
@@ -244,7 +252,7 @@ func (d *DB) SQLDB() *sql.DB {
 //   - ChangesetStore (submit, publish, conflict checks, path heads, stacks, outbox).
 //   - SliceStore.Resolve, Get, CoveringIDsByPath, secrets, members, tags.
 //   - BlobStore upload/validation lookups (GetByID*, GetByContentHash, SliceAssociations).
-//   - AgentStore, CheckStore, EventStore, AutomationStore, FeedbackStore,
+//   - AgentStore, CheckStore, EventStore, AutomationStore, IssueStore,
 //     GitMirrorStore, LeaseStore, RateLimiter, and GC.
 func (d *DB) ReadSQLDB() *sql.DB {
 	return d.readDB()
@@ -264,7 +272,7 @@ func (d *DB) PingContext(ctx context.Context) error {
 
 func (d *DB) SetTreeStore(trees *treestore.Store) {
 	d.auth.trees = trees
-	d.repository.trees = trees
+	d.repository.setTreeStore(trees)
 	d.changesets.trees = trees
 }
 
@@ -306,6 +314,11 @@ func (d *DB) Events() *EventStore {
 	return d.events
 }
 
+// DomainEvents returns the monotonically sequenced domain event store.
+func (d *DB) DomainEvents() *DomainEventStore {
+	return d.domainEvents
+}
+
 // Blames returns the blame snapshot store (design/27_blame.md).
 func (d *DB) Blames() *BlameStore {
 	return d.blames
@@ -316,14 +329,39 @@ func (d *DB) GitMirrors() *GitMirrorStore {
 	return d.mirrors
 }
 
-// Feedback returns the feedback store (design/25_feedback.md).
-func (d *DB) Feedback() *FeedbackStore {
-	return d.feedback
+// Issues returns the slice-scoped issue tracker store.
+func (d *DB) Issues() *IssueStore {
+	return d.issues
+}
+
+// Releases returns the slice-scoped releases and assets store.
+func (d *DB) Releases() *ReleaseStore {
+	return d.releases
+}
+
+// CodeIntel returns the slice-scoped SCIP code intelligence index store.
+func (d *DB) CodeIntel() *CodeIntelStore {
+	return d.codeIntel
 }
 
 // Notifications returns the inbox notifications store.
 func (d *DB) Notifications() *NotificationStore {
 	return d.notifications
+}
+
+// Caches returns the warm build-cache snapshot metadata store (RFC 45).
+func (d *DB) Caches() *CacheStore {
+	return d.caches
+}
+
+// Projectors returns the FileProjector commit-head checkpoint store.
+func (d *DB) Projectors() *ProjectorStore {
+	return d.projectors
+}
+
+// LandQueue returns the durable speculative land queue store.
+func (d *DB) LandQueue() *LandQueueStore {
+	return d.landQueue
 }
 
 // PackedObjects returns the Postgres byte-range index for packed object storage.
@@ -356,18 +394,26 @@ func (d *DB) initStores() {
 	d.slices = &SliceStore{db: d.db, readPool: d.readPool}
 	d.changesets = &ChangesetStore{
 		db:         d.db,
+		readPool:   d.readPool,
 		publishDB:  d.publishDB,
+		objects:    d.logObjects,
 		repository: d.repository,
 		slices:     d.slices,
 		leases:     d.leases,
 	}
 	d.agents = &AgentStore{db: d.db}
-	d.checks = &CheckStore{db: d.db, readPool: d.readPool}
+	d.checks = &CheckStore{db: d.db, readPool: d.readPool, objects: d.logObjects}
 	d.events = &EventStore{db: d.db}
-	d.automations = &AutomationStore{db: d.db}
-	d.feedback = &FeedbackStore{db: d.db}
+	d.domainEvents = &DomainEventStore{db: d.db}
+	d.automations = &AutomationStore{db: d.db, objects: d.logObjects}
+	d.issues = &IssueStore{db: d.db, readPool: d.readPool}
+	d.releases = &ReleaseStore{db: d.db, readPool: d.readPool}
+	d.codeIntel = &CodeIntelStore{db: d.db, readPool: d.readPool}
 	d.notifications = &NotificationStore{db: d.db}
-	d.blames = &BlameStore{db: d.db, readPool: d.readPool}
+	d.caches = &CacheStore{db: d.db, readPool: d.readPool}
+	d.projectors = &ProjectorStore{db: d.db}
+	d.landQueue = &LandQueueStore{db: d.db, readPool: d.readPool}
+	d.blames = &BlameStore{db: d.db, readPool: d.readPool, objects: d.logObjects}
 	d.mirrors = &GitMirrorStore{db: d.db}
 	d.packedObjects = &PackedObjectStore{db: d.db, readPool: d.readPool, writeDB: d.publishDB}
 }

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"gitslice.io/gitslice/contracts/model"
+	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -28,7 +30,7 @@ const (
 var artifactNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 func automationArtifactObjectKey(sha256Hex string) string {
-	return "automation-artifacts/" + sha256Hex
+	return storage.AutomationArtifactObjectKey(sha256Hex)
 }
 
 func rootRunIDFor(run *storage.AutomationRun) string {
@@ -86,7 +88,7 @@ func (s *AutomationRunService) resolveArtifactRootRunID(r *http.Request, call *r
 		return "", grpcError(err)
 	}
 	if target.Account != call.run.Account || target.Folder != call.run.Folder {
-		return "", status.Errorf(codes.PermissionDenied, "run %s is outside %s:%s", requestedRunID, call.run.Account, call.run.Folder)
+		return "", status.Errorf(codes.PermissionDenied, "run %s is outside %s", requestedRunID, model.FormatDepotPath(call.run.Folder))
 	}
 	return rootRunIDFor(target), nil
 }
@@ -162,9 +164,26 @@ func (s *AutomationRunService) handleUploadArtifact(w http.ResponseWriter, r *ht
 		return
 	}
 
+	var ingestedCodeIntel *corev1.CodeIntelIndex
+	if isCodeIntelArtifactName(name) && s.CodeIntel != nil {
+		q := r.URL.Query()
+		idx, ierr := s.ingestRunCodeIntel(r.Context(), call, data, runCodeIntelOptions{
+			Slice:          q.Get("slice"),
+			CommitID:       q.Get("commit_id"),
+			PathPrefix:     q.Get("path_prefix"),
+			IndexerName:    q.Get("indexer"),
+			IndexerVersion: q.Get("indexer_version"),
+		})
+		if ierr != nil {
+			writeArchiveError(w, ierr)
+			return
+		}
+		ingestedCodeIntel = idx
+	}
+
 	sum := sha256.Sum256(data)
 	sumHex := hex.EncodeToString(sum[:])
-	if err := s.Tree.Objects.Put(r.Context(), automationArtifactObjectKey(sumHex), bytes.NewReader(data)); err != nil {
+	if err := s.Tree.Objects.Put(r.Context(), storage.AutomationArtifactObjectKey(sumHex), bytes.NewReader(data)); err != nil {
 		http.Error(w, "store artifact: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -182,15 +201,19 @@ func (s *AutomationRunService) handleUploadArtifact(w http.ResponseWriter, r *ht
 		writeArchiveError(w, grpcError(err))
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"id":          saved.ID,
 		"name":        saved.Name,
 		"sha256":      saved.SHA256,
 		"size_bytes":  saved.SizeBytes,
 		"run_id":      saved.RunID,
 		"root_run_id": saved.RootRunID,
-	})
+	}
+	if ingestedCodeIntel != nil {
+		resp["codeintel"] = runCodeIntelResponseJSON(ingestedCodeIntel)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (s *AutomationRunService) handleDownloadArtifact(w http.ResponseWriter, r *http.Request, call *runCall, name string) {
@@ -212,7 +235,7 @@ func (s *AutomationRunService) handleDownloadArtifact(w http.ResponseWriter, r *
 		writeArchiveError(w, grpcError(err))
 		return
 	}
-	rc, err := s.Tree.Objects.Get(r.Context(), automationArtifactObjectKey(meta.SHA256), 0, 0)
+	rc, err := s.Tree.Objects.Get(r.Context(), storage.AutomationArtifactObjectKey(meta.SHA256), 0, 0)
 	if err != nil {
 		writeArchiveError(w, grpcError(err))
 		return

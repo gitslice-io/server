@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"gitslice.io/gitslice/core/objectstore"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
 
@@ -30,6 +31,7 @@ type AuthStore interface {
 	UsernamesForSubjects(ctx context.Context, subjectIDs []string) (map[string]string, error)
 	RegisterAgent(ctx context.Context, in RegisterAgentInput) (*RegisteredAgent, error)
 	CreateDelegatedAgent(ctx context.Context, in CreateDelegatedAgentInput) (*CreateDelegatedAgentResult, error)
+	EnrollAgent(ctx context.Context, in EnrollAgentInput) (*EnrollAgentResult, error)
 	CreateAgentInvite(ctx context.Context, in CreateAgentInviteInput) (*CreateAgentInviteResult, error)
 	ListAgentInvites(ctx context.Context, actorID string) ([]AgentInvite, error)
 	RevokeAgentInvite(ctx context.Context, actorID, inviteID string) error
@@ -73,7 +75,7 @@ type BlobStore interface {
 
 type ChangesetStore interface {
 	StackStore
-	PathIntentStore
+	ChangesetReviewStore
 
 	Create(ctx context.Context, subjectID string, req *corev1.CreateChangesetRequest) (*corev1.Changeset, error)
 	Get(ctx context.Context, changesetID string) (*corev1.Changeset, error)
@@ -98,6 +100,66 @@ type ChangesetStore interface {
 	AddCollaborator(ctx context.Context, changesetID, subjectID, addedBy string) (*corev1.Changeset, error)
 	RemoveCollaborator(ctx context.Context, changesetID, subjectID string) (*corev1.Changeset, error)
 	Handoff(ctx context.Context, changesetID, newAuthorSubjectID string) (*corev1.Changeset, error)
+	UpsertPatchsetConversation(ctx context.Context, rec PatchsetConversationRecord) (*corev1.PatchsetConversationSummary, error)
+	GetPatchsetConversationRecord(ctx context.Context, changesetID, patchsetID string) (*PatchsetConversationRecord, error)
+	DeletePatchsetConversation(ctx context.Context, changesetID, patchsetID string) error
+}
+
+type CreateReviewThreadInput struct {
+	ChangesetID     string
+	PatchsetID      string
+	Path            string
+	Side            string
+	StartLine       int32
+	EndLine         int32
+	AuthorSubjectID string
+	Body            string
+	Suggestion      string
+}
+
+type ReplyReviewThreadInput struct {
+	ChangesetID     string
+	ThreadID        string
+	AuthorSubjectID string
+	Body            string
+	Suggestion      string
+}
+
+type SubmitReviewInput struct {
+	ChangesetID string
+	SubjectID   string
+	Verdict     string // "approved", "changes_requested", or "commented"
+	Body        string
+}
+
+type ChangesetPatchsetRef struct {
+	ChangesetID string
+	PatchsetID  string
+}
+
+type ChangesetReviewCounts struct {
+	UnresolvedThreads int32
+	ChangesRequested  int32
+}
+
+// ChangesetReviewStore persists inline/general review threads, comments, and
+// formal review verdicts (approved, changes_requested, commented).
+type ChangesetReviewStore interface {
+	ListReviewThreads(ctx context.Context, changesetID, status string) ([]*corev1.ReviewThread, error)
+	CreateReviewThread(ctx context.Context, in CreateReviewThreadInput) (*corev1.ReviewThread, error)
+	ReplyReviewThread(ctx context.Context, in ReplyReviewThreadInput) (*corev1.ReviewComment, error)
+	SetReviewThreadStatus(ctx context.Context, changesetID, threadID, status, actorSubjectID string) (*corev1.ReviewThread, error)
+	SubmitChangesetReview(ctx context.Context, in SubmitReviewInput) (*corev1.ChangesetReview, error)
+	ListChangesetReviews(ctx context.Context, changesetID string) ([]*corev1.ChangesetReview, error)
+	ReviewSummaryCountsByChangesets(ctx context.Context, refs []ChangesetPatchsetRef) (map[string]ChangesetReviewCounts, error)
+}
+
+// DiffChangesetLoader is optionally implemented by ChangesetStore backends to
+// load a changeset for DiffChangeset while hydrating offloaded patchset
+// payloads only for the selected diff endpoints (skipping approvals,
+// conversation summaries, and unrelated patchsets).
+type DiffChangesetLoader interface {
+	GetForDiff(ctx context.Context, changesetID, fromSelector, toSelector string) (*corev1.Changeset, error)
 }
 
 type DerivedIndexStore interface {
@@ -123,6 +185,8 @@ type RepositoryStore interface {
 	GetOrCreateGitImport(ctx context.Context, subjectID, source, mountPath string, sliceRef *corev1.SliceRef, sliceID, targetRef, mode string, totalCommits int) (*GitImportRecord, error)
 	GetGitImport(ctx context.Context, source, mountPath, sliceID, targetRef, mode string) (*GitImportRecord, error)
 	GetGitImportByID(ctx context.Context, importID string) (*GitImportRecord, error)
+	ListGitImportsByMount(ctx context.Context, mountPath, targetRef string) ([]GitImportRecord, error)
+	ResumeGitImport(ctx context.Context, importID string, totalCommits int) (*GitImportRecord, error)
 	ListGitImportCommits(ctx context.Context, importID string) ([]GitImportedCommitRecord, error)
 	RecordGitImportCommit(ctx context.Context, record GitImportedCommitRecord) error
 	GitImportsForCommits(ctx context.Context, nativeCommitIDs []string) (map[string]GitImportedCommitRecord, error)
@@ -141,6 +205,7 @@ type RepositoryStore interface {
 	CurrentPathEntitiesByPrefixes(ctx context.Context, refName string, prefixes []string) ([]CurrentPathEntity, error)
 	CurrentPathEntitiesByPrefixesLimited(ctx context.Context, refName string, prefixes []string, limit int) ([]CurrentPathEntity, error)
 	CurrentPathEntitiesByPaths(ctx context.Context, refName string, paths []string) ([]CurrentPathEntity, error)
+	ExpandEntityLineage(ctx context.Context, refs []HistoryEntityRef, maxDepth int) ([]HistoryEntityRef, error)
 	FileChanges(ctx context.Context, refName string, commitIDs []string) ([]FileChange, error)
 	GetFile(ctx context.Context, commitID, p string) (*FileEntry, error)
 	GetEntry(ctx context.Context, commitID, p string) (*TreeEntry, error)
@@ -174,6 +239,7 @@ type SliceStore interface {
 	SetArchived(ctx context.Context, sliceID string, archived bool) (*corev1.Slice, error)
 	SetDescription(ctx context.Context, sliceID, description string) (*corev1.Slice, error)
 	SetMergeOnSubmit(ctx context.Context, sliceID string, enabled bool) (*corev1.Slice, error)
+	SetMergeQueueMode(ctx context.Context, sliceID, mode string) (*corev1.Slice, error)
 	CoveringIDsByPath(ctx context.Context, paths []string) (map[string][]string, error)
 }
 
@@ -191,6 +257,7 @@ type CheckStore interface {
 	ListDaemonCheckRunsSince(ctx context.Context, daemonIDs []string, since time.Time, limit int) ([]*corev1.CheckRun, error)
 	CancelOpenCheckRunsBeforePatchset(ctx context.Context, changesetID, currentPatchsetID string) ([]*corev1.CheckRun, error)
 	UpdateCheckRunStatus(ctx context.Context, runID, status string, exitCode int32, summary string) (*corev1.CheckRun, error)
+	SetCheckRunMetrics(ctx context.Context, runID string, metrics *corev1.RunMetrics) error
 	AppendCheckRunLog(ctx context.Context, runID string, seq int64, stream, chunk string) (inserted bool, err error)
 	ListCheckRunLogs(ctx context.Context, runID string, afterSeq int64) ([]*corev1.CheckRunLog, error)
 	SetCheckRunDetails(ctx context.Context, runID string, details CheckRunDetails) (*corev1.CheckRun, error)
@@ -210,6 +277,21 @@ type CheckStore interface {
 	ReassignCheckRun(ctx context.Context, runID, fromDaemon, toDaemon string) (bool, error)
 }
 
+// CheckRunStatusRow is the minimal per-check projection needed to build a
+// ChangesetCheckSummary for list views without scanning logs or annotations.
+type CheckRunStatusRow struct {
+	PatchsetID string
+	CheckName  string
+	Status     string
+	Provenance string
+}
+
+// BatchCheckRunSummaryStore is optionally implemented by CheckStore backends to
+// fetch non-superseded check run statuses for many patchsets in one query.
+type BatchCheckRunSummaryStore interface {
+	ListCheckRunStatusesByPatchsets(ctx context.Context, patchsetIDs []string) (map[string][]CheckRunStatusRow, error)
+}
+
 type AgentStore interface {
 	RegisterDaemon(ctx context.Context, in AgentDaemonInput) (*corev1.AgentDaemon, error)
 	SetDaemonStatus(ctx context.Context, daemonID, status string) error
@@ -227,4 +309,11 @@ type AgentStore interface {
 	DaemonExposedTo(ctx context.Context, daemonID, sliceID string) (bool, error)
 	ListDaemonExposures(ctx context.Context, daemonIDs []string) (map[string][]string, error)
 	ListDaemonsExposedToSlice(ctx context.Context, sliceID string) ([]*corev1.AgentDaemon, error)
+	ListDaemonsExposedToSlices(ctx context.Context, sliceIDs []string) ([]*corev1.AgentDaemon, error)
+}
+
+// ObjectGCBackend is optionally implemented by storage backends that support
+// online reachable-graph mark-and-sweep garbage collection over the object store.
+type ObjectGCBackend interface {
+	RunObjectGC(ctx context.Context, objects objectstore.Store, opts ObjectGCOptions) (ObjectGCStats, error)
 }

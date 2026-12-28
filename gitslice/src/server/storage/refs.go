@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 
-	"gitslice.io/gitslice/core/paths"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
 
@@ -56,9 +55,9 @@ func IsValidTargetRef(ref string) bool {
 	return ok
 }
 
-// SliceTargetAccount returns the owning account slug and ok=true when slice is
-// single-account (every included path sits under /<slice.Ref.Account>).
-// Multi-account slices return ("", false) and remain on refs/global/main.
+// SliceTargetAccount returns the owning account slug and ok=true for a slice.
+// Every slice belongs to a single account (ValidateSliceDefinition rejects
+// included paths outside /<account>; multi-account slices are not supported).
 func SliceTargetAccount(slice *corev1.Slice) (string, bool) {
 	if slice == nil || slice.GetRef() == nil {
 		return "", false
@@ -66,16 +65,6 @@ func SliceTargetAccount(slice *corev1.Slice) (string, bool) {
 	account, err := NormalizeSlug(slice.GetRef().GetAccount(), "account")
 	if err != nil {
 		return "", false
-	}
-	accountPrefix := "/" + account
-	for _, raw := range slice.GetDefinition().GetIncludedPaths() {
-		p, err := paths.CanonicalPrefix(raw)
-		if err != nil {
-			return "", false
-		}
-		if !paths.Contains(accountPrefix, p) {
-			return "", false
-		}
 	}
 	return account, true
 }
@@ -113,11 +102,11 @@ func ResolveAccountTargetRef(ctx context.Context, lookup any, account string) (s
 }
 
 // ResolveSliceDefaultTargetRef returns the default target ref for slice:
-// its account's default_target_ref when slice is single-account, or
-// DefaultTargetRef for multi-account slices.
+// its owning account's default_target_ref (falling back to DefaultTargetRef
+// only when slice has no valid account ref).
 func ResolveSliceDefaultTargetRef(ctx context.Context, lookup any, slice *corev1.Slice) (string, error) {
-	account, single := SliceTargetAccount(slice)
-	if !single {
+	account, ok := SliceTargetAccount(slice)
+	if !ok {
 		return DefaultTargetRef, nil
 	}
 	return ResolveAccountTargetRef(ctx, lookup, account)
@@ -158,4 +147,42 @@ type DirectFileEdit struct {
 // Blobs referenced by upsert edits must already be persisted in object storage.
 type RefEditCommitter interface {
 	CommitEditsOnRef(ctx context.Context, targetRef, subjectID string, edits []DirectFileEdit, message string) (commitID string, err error)
+}
+
+type expectedAccountRefContextKey struct{}
+
+type expectedAccountRef struct {
+	account   string
+	targetRef string
+}
+
+// WithExpectedAccountRef attaches an authoritative-ref assertion to ctx so
+// background projectors (e.g. SliceManifestProjector, TriggerProjector)
+// revalidate account ownership inside the storage persistence transaction and
+// fail cleanly with ErrAccountRefChanged if the account migrated concurrently.
+func WithExpectedAccountRef(ctx context.Context, account, targetRef string) context.Context {
+	slug, err := NormalizeSlug(account, "account")
+	if err != nil || slug == "" {
+		return ctx
+	}
+	targetRef = strings.TrimSpace(targetRef)
+	if targetRef == "" {
+		targetRef = DefaultTargetRef
+	}
+	return context.WithValue(ctx, expectedAccountRefContextKey{}, expectedAccountRef{
+		account:   slug,
+		targetRef: targetRef,
+	})
+}
+
+// ExpectedAccountRefFrom returns any authoritative-ref assertion attached to ctx.
+func ExpectedAccountRefFrom(ctx context.Context) (account, targetRef string, ok bool) {
+	if ctx == nil {
+		return "", "", false
+	}
+	v, ok := ctx.Value(expectedAccountRefContextKey{}).(expectedAccountRef)
+	if !ok || v.account == "" {
+		return "", "", false
+	}
+	return v.account, v.targetRef, true
 }

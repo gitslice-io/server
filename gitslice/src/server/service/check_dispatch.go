@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"gitslice.io/gitslice/contracts/automationspec"
 	"gitslice.io/gitslice/contracts/checks"
@@ -17,7 +18,9 @@ import (
 	"gitslice.io/gitslice/server/internal/authz"
 	"gitslice.io/gitslice/server/internal/automations"
 	"gitslice.io/gitslice/server/internal/clusterbus"
+	"gitslice.io/gitslice/server/internal/pubsub"
 	"gitslice.io/gitslice/server/internal/runnerhub"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -35,7 +38,9 @@ type checkDispatcher struct {
 	ObjectStore ObjectStore
 
 	hub        *runnerhub.Hub
+	checkLogs  *pubsub.Hub[*corev1.CheckRunLog]
 	bus        clusterbus.Bus
+	watch      *notification.WatchHub
 	serverAddr string
 
 	// wake tells a daemon waiting on standby that queued check runs are
@@ -66,6 +71,10 @@ func (d *checkDispatcher) sendChecks(ctx context.Context, cs *corev1.Changeset, 
 }
 
 func (d *checkDispatcher) sendChecksForTargets(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset, specs []checks.CheckSpec, triggerRunID string, targets []string) (int, error) {
+	return d.sendChecksForTargetsWithPreview(ctx, cs, slice, patchset, specs, triggerRunID, targets, false)
+}
+
+func (d *checkDispatcher) sendChecksForTargetsWithPreview(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset, specs []checks.CheckSpec, triggerRunID string, targets []string, isPreview bool) (int, error) {
 	var handOutOrder []string
 	seenHandOut := map[string]struct{}{}
 	created := 0
@@ -95,6 +104,7 @@ func (d *checkDispatcher) sendChecksForTargets(ctx context.Context, cs *corev1.C
 			Provenance:      "ci",
 			Status:          "queued",
 			AutomationRunID: triggerRunID,
+			IsPreview:       isPreview,
 		})
 		if err != nil {
 			slog.Warn("failed to create ci check run", "changeset_id", cs.Id, "patchset_id", patchset.Id, "check", spec.Name, "error", err)
@@ -116,6 +126,7 @@ func (d *checkDispatcher) sendChecksForTargets(ctx context.Context, cs *corev1.C
 		if _, ok := seenHandOut[daemonID]; !ok {
 			seenHandOut[daemonID] = struct{}{}
 			handOutOrder = append(handOutOrder, daemonID)
+			d.notifyRunnerJobActivity(ctx, slice.GetRef().GetAccount(), daemonID)
 		}
 	}
 	unlockAssign()
@@ -150,23 +161,75 @@ func (d *checkDispatcher) handOut(ctx context.Context, daemonID string) {
 }
 
 // effectiveCIDaemonPool returns the slice's explicit CI daemon pool if set,
-// else falls back to the account-level CI daemon pool.
+// else the account-level CI daemon pool, else all non-events-only runners
+// belonging to the slice's account (preferring unlabeled or "ci"-labeled
+// runners first for default jobs) without requiring per-slice ExposeRunner.
 func (d *checkDispatcher) effectiveCIDaemonPool(ctx context.Context, slice *corev1.Slice) ([]string, bool) {
 	if pool := storage.CIDaemonPool(slice); len(pool) > 0 {
 		return pool, false
 	}
-	if d == nil || d.Slices == nil || slice == nil {
+	if d == nil || slice == nil {
 		return nil, false
 	}
 	account := strings.TrimSpace(slice.GetRef().GetAccount())
 	if account == "" {
 		return nil, false
 	}
-	pool, _, err := d.Slices.AccountCIDaemons(ctx, account)
-	if err != nil || len(pool) == 0 {
-		return nil, false
+	if d.Slices != nil {
+		if pool, _, err := d.Slices.AccountCIDaemons(ctx, account); err == nil && len(pool) > 0 {
+			return pool, true
+		}
 	}
-	return pool, true
+	if pool := d.sameAccountDaemonPool(ctx, account); len(pool) > 0 {
+		return pool, true
+	}
+	return nil, false
+}
+
+// sameAccountDaemonPool lists all non-events-only runners belonging to account,
+// ordering general/unlabeled and "ci"-labeled runners before specialized ones.
+func (d *checkDispatcher) sameAccountDaemonPool(ctx context.Context, account string) []string {
+	if d == nil || d.Agents == nil || strings.TrimSpace(account) == "" {
+		return nil
+	}
+	daemons, err := d.Agents.ListDaemonsForAccounts(ctx, []string{account})
+	if err != nil || len(daemons) == 0 {
+		return nil
+	}
+	var primary, specialized []string
+	for _, daemon := range daemons {
+		if daemon == nil || strings.TrimSpace(daemon.GetId()) == "" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(daemon.GetAccount()), account) {
+			continue
+		}
+		if isEventsOnlyDaemonRuntime(daemon.GetRuntime()) {
+			continue
+		}
+		if isGeneralCIRunner(daemon) {
+			primary = append(primary, daemon.GetId())
+		} else {
+			specialized = append(specialized, daemon.GetId())
+		}
+	}
+	return append(primary, specialized...)
+}
+
+func isGeneralCIRunner(daemon *corev1.AgentDaemon) bool {
+	if daemon == nil {
+		return false
+	}
+	labels := daemon.GetLabels()
+	if len(labels) == 0 {
+		return true
+	}
+	for _, l := range labels {
+		if strings.EqualFold(strings.TrimSpace(l), "ci") {
+			return true
+		}
+	}
+	return false
 }
 
 // MatchesPoolRunsOn reports whether any daemon in the changeset slice's
@@ -309,7 +372,22 @@ func (d *checkDispatcher) pickDaemonForLoad(ctx context.Context, slice *corev1.S
 }
 
 func (d *checkDispatcher) pickDaemonForLoadAndTargets(ctx context.Context, slice *corev1.Slice, extraLoad map[string]int, targets []string) (string, string) {
+	account := strings.TrimSpace(slice.GetRef().GetAccount())
 	pool, fromAccount := d.effectiveCIDaemonPool(ctx, slice)
+	if len(targets) > 0 && account != "" {
+		if extra := d.sameAccountDaemonPool(ctx, account); len(extra) > 0 {
+			seen := make(map[string]struct{}, len(pool)+len(extra))
+			for _, id := range pool {
+				seen[id] = struct{}{}
+			}
+			for _, id := range extra {
+				if _, dup := seen[id]; !dup {
+					seen[id] = struct{}{}
+					pool = append(pool, id)
+				}
+			}
+		}
+	}
 	if len(pool) == 0 {
 		return "", ""
 	}
@@ -321,7 +399,6 @@ func (d *checkDispatcher) pickDaemonForLoadAndTargets(ctx context.Context, slice
 			subjectsByID, _ = d.Agents.DaemonSubjects(ctx, pool)
 		}
 	}
-	account := strings.TrimSpace(slice.GetRef().GetAccount())
 	firstRefusal, fallback := "", ""
 	var best daemonCandidate
 	haveBest := false
@@ -335,7 +412,8 @@ func (d *checkDispatcher) pickDaemonForLoadAndTargets(ctx context.Context, slice
 				continue
 			}
 		}
-		if !fromAccount {
+		sameAccount := daemon != nil && account != "" && strings.EqualFold(strings.TrimSpace(daemon.GetAccount()), account)
+		if !fromAccount && !sameAccount {
 			if refusal := d.ciDaemonRefusal(ctx, slice.GetId(), daemonID); refusal != "" {
 				if firstRefusal == "" {
 					firstRefusal = refusal
@@ -381,29 +459,34 @@ func (d *checkDispatcher) daemonMatchesRunsOn(ctx context.Context, account strin
 			labels[v] = true
 		}
 	}
-	for _, l := range daemon.GetLabels() {
-		addLabel(l)
-	}
-	if meta := daemon.GetMetadata(); meta != nil {
-		// Only trust client-reported --label metadata for account admins (matching
-		// service/automation_runner.go); non-admin runners rely on server-managed
-		// daemon.Labels set via SetRunnerLabels.
-		trustSelfLabels := false
-		if subjectID != "" && account != "" && d.Auth != nil {
-			if ok, err := canAuthorizeAccount(ctx, d.Auth, subjectID, account, authz.ActionAdmin); err == nil && ok {
-				trustSelfLabels = true
-			}
+	// Only honor server-managed daemon labels/names from a daemon belonging to
+	// this account (or owned by an account admin) so a non-admin cannot
+	// transplant labels from a personal or foreign daemon. Only trust
+	// client-reported metadata (labels, os, arch) for account admins (matching
+	// service/automation_runner.go).
+	sameAccount := account != "" && strings.EqualFold(strings.TrimSpace(daemon.GetAccount()), account)
+	trustSelfLabels := false
+	if subjectID != "" && account != "" && d.Auth != nil {
+		if ok, err := canAuthorizeAccount(ctx, d.Auth, subjectID, account, authz.ActionAdmin); err == nil && ok {
+			trustSelfLabels = true
 		}
-		if trustSelfLabels {
+	}
+	if sameAccount || trustSelfLabels {
+		for _, l := range daemon.GetLabels() {
+			addLabel(l)
+		}
+		addLabel(daemon.GetName())
+		addLabel(daemon.GetDisplayName())
+	}
+	if trustSelfLabels {
+		if meta := daemon.GetMetadata(); meta != nil {
 			for _, l := range meta.GetLabels() {
 				addLabel(l)
 			}
+			addLabel(meta.GetOs())
+			addLabel(meta.GetArch())
 		}
-		addLabel(meta.GetOs())
-		addLabel(meta.GetArch())
 	}
-	addLabel(daemon.GetName())
-	addLabel(daemon.GetDisplayName())
 
 	for _, raw := range targets {
 		kind, canonical, err := automations.ParseRunsOnTarget(raw)
@@ -418,26 +501,6 @@ func (d *checkDispatcher) daemonMatchesRunsOn(ctx context.Context, account strin
 		case automations.RunsOnKindLabel:
 			if labels[canonical] {
 				return true
-			}
-		case automations.RunsOnKindGroup:
-			groupLookup, ok := d.Auth.(interface {
-				GetGroup(context.Context, string, string) (*storage.AccountGroup, error)
-			})
-			if !ok || subjectID == "" {
-				continue
-			}
-			acct, groupName, parsed := storage.ParseGroupRef(canonical)
-			if !parsed || (account != "" && !strings.EqualFold(acct, account)) {
-				continue
-			}
-			group, gerr := groupLookup.GetGroup(ctx, acct, groupName)
-			if gerr != nil || group == nil {
-				continue
-			}
-			for _, m := range group.Members {
-				if strings.EqualFold(strings.TrimSpace(m.SubjectID), subjectID) {
-					return true
-				}
 			}
 		}
 	}
@@ -548,23 +611,36 @@ func (d *checkDispatcher) ciDaemonRefusal(ctx context.Context, sliceID, daemonID
 }
 
 // ciDaemonRefusalForSlice checks whether daemonID is still authorized to run
-// checks for slice: either explicitly exposed to slice (when slice sets its own
-// pool or has an exposure) or still listed in the account's CI runner pool.
+// checks for slice: either explicitly exposed to slice, listed in the account's
+// CI runner pool, or registered directly under the slice's own account.
 func (d *checkDispatcher) ciDaemonRefusalForSlice(ctx context.Context, slice *corev1.Slice, daemonID string) string {
 	daemonID = strings.TrimSpace(daemonID)
 	if d == nil || daemonID == "" || slice == nil {
 		return ""
 	}
-	if len(storage.CIDaemonPool(slice)) > 0 {
-		return d.ciDaemonRefusal(ctx, slice.GetId(), daemonID)
+	account := strings.TrimSpace(slice.GetRef().GetAccount())
+	if d.Agents != nil && account != "" {
+		if daemon, err := d.Agents.GetDaemon(ctx, daemonID); err == nil && daemon != nil {
+			if strings.EqualFold(strings.TrimSpace(daemon.GetAccount()), account) && !isEventsOnlyDaemonRuntime(daemon.GetRuntime()) {
+				return ""
+			}
+		}
 	}
-	if d.Slices != nil {
-		if account := strings.TrimSpace(slice.GetRef().GetAccount()); account != "" {
-			if pool, _, err := d.Slices.AccountCIDaemons(ctx, account); err == nil {
-				for _, id := range pool {
-					if id == daemonID {
-						return ""
-					}
+	if len(storage.CIDaemonPool(slice)) > 0 {
+		refusal := d.ciDaemonRefusal(ctx, slice.GetId(), daemonID)
+		if refusal == "" {
+			return ""
+		}
+		if homeID := accountHomeSliceID(ctx, d.Slices, account); homeID != "" && homeID != slice.GetId() && d.ciDaemonRefusal(ctx, homeID, daemonID) == "" {
+			return ""
+		}
+		return refusal
+	}
+	if d.Slices != nil && account != "" {
+		if pool, _, err := d.Slices.AccountCIDaemons(ctx, account); err == nil {
+			for _, id := range pool {
+				if id == daemonID {
+					return ""
 				}
 			}
 		}
@@ -572,6 +648,11 @@ func (d *checkDispatcher) ciDaemonRefusalForSlice(ctx context.Context, slice *co
 	if d.Agents != nil {
 		if exposed, err := d.Agents.DaemonExposedTo(ctx, daemonID, slice.GetId()); err == nil && exposed {
 			return ""
+		}
+		if homeID := accountHomeSliceID(ctx, d.Slices, account); homeID != "" && homeID != slice.GetId() {
+			if exposed, err := d.Agents.DaemonExposedTo(ctx, daemonID, homeID); err == nil && exposed {
+				return ""
+			}
 		}
 	}
 	return "the CI runner is no longer configured for this account or slice; choose a CI runner in account settings or slice settings"
@@ -591,6 +672,48 @@ func (d *checkDispatcher) cancelOpenCheckRunsBeforePatchset(ctx context.Context,
 	}
 }
 
+func (d *checkDispatcher) notifyRunnerJobActivity(ctx context.Context, account, daemonID string) {
+	if d == nil || d.watch == nil {
+		return
+	}
+	daemonID = strings.TrimSpace(daemonID)
+	if daemonID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	seen := make(map[string]struct{}, 2)
+	emit := func(acct string) {
+		acct = strings.ToLower(strings.TrimSpace(acct))
+		if acct == "" {
+			return
+		}
+		if _, dup := seen[acct]; dup {
+			return
+		}
+		seen[acct] = struct{}{}
+		d.watch.NotifyRunner(nctx, acct, daemonID, "runner.updated")
+	}
+	if strings.TrimSpace(account) != "" {
+		emit(account)
+	}
+	if d.Agents != nil {
+		if dm, err := d.Agents.GetDaemon(nctx, daemonID); err == nil && dm != nil {
+			emit(dm.GetAccount())
+		}
+	}
+	if d.Slices != nil {
+		if acctsByDaemon, err := d.Slices.ListAccountsByCIDaemon(nctx, []string{daemonID}); err == nil {
+			for _, acct := range acctsByDaemon[daemonID] {
+				emit(acct)
+			}
+		}
+	}
+}
+
 func (d *checkDispatcher) cancelCheckRun(run *corev1.CheckRun) {
 	if d == nil || d.hub == nil || run == nil || strings.TrimSpace(run.GetDaemonId()) == "" || strings.TrimSpace(run.GetId()) == "" {
 		return
@@ -603,6 +726,9 @@ func (d *checkDispatcher) cancelCheckRun(run *corev1.CheckRun) {
 			RunId: runID,
 		}}})
 	}
+	if d.checkLogs != nil {
+		d.checkLogs.Publish(runID, nil)
+	}
 	publishClusterSignal(context.Background(), d.bus, clusterbus.Signal{
 		Kind:   clusterbus.KindDaemonCheckCancel,
 		Target: daemonID,
@@ -612,6 +738,7 @@ func (d *checkDispatcher) cancelCheckRun(run *corev1.CheckRun) {
 		Kind:   clusterbus.KindCheckLog,
 		Target: runID,
 	})
+	d.notifyRunnerJobActivity(context.Background(), "", daemonID)
 }
 
 func (d *checkDispatcher) rerunCheck(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset, prior *corev1.CheckRun) (*corev1.CheckRun, error) {
@@ -623,6 +750,9 @@ func (d *checkDispatcher) rerunCheck(ctx context.Context, cs *corev1.Changeset, 
 	}
 	if prior == nil {
 		return nil, status.Error(codes.FailedPrecondition, "check run context is incomplete")
+	}
+	if prior.GetIsPreview() {
+		return nil, status.Error(codes.FailedPrecondition, "preview check runs cannot be rerun as checks; rerun the automation instead")
 	}
 	checkName := strings.TrimSpace(prior.GetCheckName())
 	if checkName == "" {
@@ -650,6 +780,7 @@ func (d *checkDispatcher) rerunCheck(ctx context.Context, cs *corev1.Changeset, 
 			if err != nil {
 				return nil, err
 			}
+			d.notifyRunnerJobActivity(ctx, slice.GetRef().GetAccount(), daemonID)
 			d.handOut(ctx, daemonID)
 			return run, nil
 		}
@@ -680,6 +811,7 @@ func (d *checkDispatcher) rerunCheck(ctx context.Context, cs *corev1.Changeset, 
 			if err != nil {
 				return nil, err
 			}
+			d.notifyRunnerJobActivity(ctx, slice.GetRef().GetAccount(), daemonID)
 			d.handOut(ctx, daemonID)
 			return run, nil
 		}
@@ -728,22 +860,25 @@ func (d *checkDispatcher) LaunchAutomationBash(ctx context.Context, run storage.
 		checkName = automations.CheckID(run.AutomationID, spec.Automation.Checks[0])
 	}
 
-	if d.reuseChecks != nil && patchset.GetNumber() > 1 {
-		d.reuseChecks(ctx, cs, patchset, nil)
-	}
-
-	existing, err := d.Checks.ListCheckRuns(ctx, cs.Id, patchset.Id)
-	if err != nil {
-		return 0, err
-	}
-	for _, cr := range existing {
-		if cr.GetCheckName() != checkName {
-			continue
+	isPreview := automations.IsPreviewRun(run, spec)
+	if !isPreview {
+		if d.reuseChecks != nil && patchset.GetNumber() > 1 {
+			d.reuseChecks(ctx, cs, patchset, nil)
 		}
-		switch cr.GetStatus() {
-		case "passed", "queued", "running":
-			// Reuse already-passing or already-active check run on this patchset.
-			return 0, nil
+
+		existing, err := d.Checks.ListCheckRuns(ctx, cs.Id, patchset.Id)
+		if err != nil {
+			return 0, err
+		}
+		for _, cr := range existing {
+			if cr.GetIsPreview() || cr.GetCheckName() != checkName {
+				continue
+			}
+			switch cr.GetStatus() {
+			case "passed", "queued", "running":
+				// Reuse already-passing or already-active check run on this patchset.
+				return 0, nil
+			}
 		}
 	}
 
@@ -759,7 +894,7 @@ func (d *checkDispatcher) LaunchAutomationBash(ctx context.Context, run storage.
 	if daemonID, _ := d.pickDaemonForTargets(ctx, slice, targets); daemonID == "" && checkSpec.Image == "" && checkSpec.Build == nil && checkSpecInSlice(slice, checkSpec) {
 		return 0, nil
 	}
-	return d.sendChecksForTargets(ctx, cs, slice, patchset, []checks.CheckSpec{checkSpec}, run.ID, targets)
+	return d.sendChecksForTargetsWithPreview(ctx, cs, slice, patchset, []checks.CheckSpec{checkSpec}, run.ID, targets, isPreview)
 }
 
 func checkSpecInSlice(slice *corev1.Slice, spec checks.CheckSpec) bool {
@@ -820,6 +955,9 @@ func (d *checkDispatcher) dispatchMergeRuleChecks(ctx context.Context, cs *corev
 	existing, _ := d.Checks.ListCheckRuns(ctx, cs.Id, patchset.Id)
 	activeOrPassed := map[string]bool{}
 	for _, cr := range existing {
+		if cr == nil || cr.GetIsPreview() {
+			continue
+		}
 		switch cr.GetStatus() {
 		case "passed", "queued", "running":
 			activeOrPassed[cr.GetCheckName()] = true
@@ -1056,6 +1194,130 @@ func (d *checkDispatcher) buildAutomationBashCheckSpec(ctx context.Context, slic
 	return spec, true
 }
 
+// overlayApprovedPatchsetBuild overlays only spec.Build (and its Build
+// ContextDir materialize path) from patchset.ResultTreeId when the patchset
+// modifies .gitslice/ config and is authorized by an account admin.
+//
+// Security invariant: execution fields (Command, Secrets, Network, Services,
+// CapturePaths, Env, Setup, and the required check list) are NEVER overlaid
+// from the patchset and always remain anchored to HEAD.
+func (d *checkDispatcher) overlayApprovedPatchsetBuild(
+	ctx context.Context,
+	cs *corev1.Changeset,
+	slice *corev1.Slice,
+	patchset *corev1.Patchset,
+	checkRun *corev1.CheckRun,
+	spec checks.CheckSpec,
+) checks.CheckSpec {
+	if d == nil || d.Repository == nil || d.ObjectStore == nil || cs == nil || slice == nil || slice.GetRef() == nil || patchset == nil {
+		return spec
+	}
+	resultTreeID := strings.TrimSpace(patchset.GetResultTreeId())
+	if resultTreeID == "" {
+		return spec
+	}
+	if !d.patchsetApprovedForSensitiveCIConfig(ctx, cs, slice, patchset) {
+		return spec
+	}
+	headCommitID, err := targetRefHeadCommitID(ctx, d.Repository, cs)
+	if err != nil {
+		return spec
+	}
+	touched, err := patchsetTouchedGitslicePathAt(ctx, d.Repository, headCommitID, patchset)
+	if err != nil || touched == "" {
+		return spec
+	}
+	account := strings.TrimSpace(slice.GetRef().GetAccount())
+	if account == "" {
+		return spec
+	}
+	checkName := strings.TrimSpace(spec.Name)
+	if checkName == "" && checkRun != nil {
+		checkName = strings.TrimSpace(checkRun.GetCheckName())
+	}
+	if checkName == "" {
+		return spec
+	}
+
+	automationID := ""
+	folder := ""
+	if d.Automations != nil && checkRun != nil && strings.TrimSpace(checkRun.GetAutomationRunId()) != "" {
+		if autoRun, err := d.Automations.GetAutomationRun(ctx, checkRun.GetAutomationRunId()); err == nil && autoRun != nil {
+			automationID = strings.TrimSpace(autoRun.AutomationID)
+			folder = strings.TrimSpace(autoRun.Folder)
+		}
+	}
+	if folder == "" {
+		folder = automations.FolderOf(account, checkName)
+	}
+
+	files := TreeFiles{Repository: d.Repository, Objects: d.ObjectStore}
+	matches, _, err := automations.List(ctx, files, resultTreeID, account, folder)
+	if err != nil {
+		return spec
+	}
+	var matched *automations.Match
+	for i := range matches {
+		m := matches[i]
+		if m.Automation.Action.Kind != automations.ActionBash || m.Automation.Action.Bash == nil {
+			continue
+		}
+		if (automationID != "" && m.ID == automationID) || m.ID == checkName {
+			matched = &matches[i]
+			break
+		}
+		for _, c := range m.Automation.Checks {
+			if automations.CheckID(m.ID, c) == checkName {
+				matched = &matches[i]
+				break
+			}
+		}
+		if matched != nil {
+			break
+		}
+	}
+	if matched == nil || matched.Automation.Action.Bash.Build == nil {
+		return spec
+	}
+
+	psSpec := automationspec.BashToCheckSpec(
+		account,
+		matched.Folder,
+		spec.Name,
+		"",
+		0,
+		matched.Automation.Action.Bash,
+		nil,
+		false,
+	)
+	if psSpec.Build == nil {
+		return spec
+	}
+	spec.Build = psSpec.Build
+	spec.Image = ""
+	if ctxDir := strings.TrimSpace(psSpec.Build.ContextDir); ctxDir != "" {
+		spec.MaterializePaths = ensureBuildContextMaterializePath(spec.MaterializePaths, ctxDir)
+	}
+	return spec
+}
+
+func ensureBuildContextMaterializePath(existing []string, contextDir string) []string {
+	ctxDir := path.Clean("/" + strings.TrimSpace(contextDir))
+	if ctxDir == "" {
+		return existing
+	}
+	for _, p := range existing {
+		cleaned := path.Clean("/" + strings.TrimSpace(p))
+		if cleaned == "/" || cleaned == ctxDir {
+			return existing
+		}
+	}
+	out := make([]string, 0, len(existing)+1)
+	out = append(out, existing...)
+	out = append(out, ctxDir)
+	return out
+}
+
 func (d *checkDispatcher) enqueueCheckRun(ctx context.Context, cs *corev1.Changeset, slice *corev1.Slice, patchset *corev1.Patchset, spec checks.CheckSpec, daemonID string, prior *corev1.CheckRun, cancelReason string) (*corev1.CheckRun, error) {
 	if d.patchsetApprovedForGitsliceSecrets(ctx, cs, slice, patchset) {
 		if _, err := d.secretsForChecks(ctx, slice.GetRef().GetAccount(), []checks.CheckSpec{spec}); err != nil {
@@ -1067,6 +1329,9 @@ func (d *checkDispatcher) enqueueCheckRun(ctx context.Context, cs *corev1.Change
 	seenCancel := map[string]struct{}{}
 	if existing, err := d.Checks.ListCheckRuns(ctx, cs.Id, patchset.Id); err == nil {
 		for _, r := range existing {
+			if r == nil || r.GetIsPreview() {
+				continue
+			}
 			if r.GetCheckName() == spec.Name && (r.GetStatus() == "queued" || r.GetStatus() == "running") {
 				seenCancel[r.GetId()] = struct{}{}
 				openToCancel = append(openToCancel, r)

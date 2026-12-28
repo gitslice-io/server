@@ -7,31 +7,48 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"gitslice.io/gitslice/server/authctx"
 	"gitslice.io/gitslice/server/internal/activity"
+	"gitslice.io/gitslice/server/internal/eventbus"
 	"gitslice.io/gitslice/server/storage"
 )
 
 const (
-	inlineWait    = 2 * time.Second
-	inlineDrains  = 4
-	eventLease    = time.Minute
-	batchSize     = 50
-	maxBatches    = 10
+	inlineWait       = 2 * time.Second
+	inlineDrains     = 4
+	eventLease       = time.Minute
+	batchSize        = 50
+	maxBatches       = 10
+	historyKeep      = 30 * 24 * time.Hour
+	drainWindow      = 30 * time.Second
+	emitTimeout      = 5 * time.Second
+	maxEventAttempts = 10
+)
+
+// pollInterval and pruneInterval are vars for deterministic wakeup tests.
+var (
 	pollInterval  = 30 * time.Second
 	pruneInterval = time.Hour
-	historyKeep   = 30 * 24 * time.Hour
-	drainWindow   = 30 * time.Second
 )
+
+// projectRefTimeout bounds opportunistic inline FileProjector execution during
+// DrainOnce so a slow projection can never exhaust drainWindow or starve
+// Mirrors / Automations fan-out. Overridable in tests.
+var projectRefTimeout = 5 * time.Second
 
 // Stores are what the dispatcher reads to fan out and describe events.
 type Stores struct {
-	Events     storage.EventStore
-	Slices     storage.SliceStore
-	Changesets storage.ChangesetStore
-	Checks     storage.CheckStore
-	Auth       storage.AuthStore
+	Events       storage.EventStore
+	DomainEvents storage.DomainEventStore
+	Slices       storage.SliceStore
+	Changesets   storage.ChangesetStore
+	Checks       storage.CheckStore
+	Issues       storage.IssueStore
+	Auth         storage.AuthStore
 }
 
 // Options configure a Dispatcher.
@@ -42,9 +59,8 @@ type Options struct {
 	Automations Automations
 	// Mirrors, when set, queues and pushes slice Git mirrors.
 	Mirrors Mirrors
-	// SliceManifests, when set, projects landed /<account>/.gitslice/slices/<slice>.yaml
-	// files into slice definitions and Git mirror configs before Mirrors runs.
-	SliceManifests SliceManifests
+	// ProjectRef runs registered commit-watermark FileProjectors for a landed ref.
+	ProjectRef func(ctx context.Context, ref string) error
 	// Gate pauses timer-driven polls while the server is idle.
 	// Defaults to activity.Default when nil.
 	Gate *activity.Gate
@@ -56,14 +72,8 @@ type Options struct {
 
 // Mirrors queues Git mirror pushes for recorded events and runs due ones.
 type Mirrors interface {
-	FanOut(ctx context.Context, event storage.Event)
-	Drain(ctx context.Context)
-}
-
-// SliceManifests projects landed slice manifest files into slice definitions
-// and Git mirror configurations.
-type SliceManifests interface {
 	FanOut(ctx context.Context, event storage.Event) error
+	Drain(ctx context.Context)
 }
 
 // Triggers turns recorded events into trigger runs and runs them.
@@ -80,10 +90,12 @@ type Automations interface {
 
 // Dispatcher fans recorded events out to triggers and Git mirrors.
 type Dispatcher struct {
-	stores Stores
-	opts   Options
-	nudge  chan struct{}
-	inline chan struct{}
+	stores       Stores
+	opts         Options
+	nudge        chan struct{}
+	inline       chan struct{}
+	inlineWG     sync.WaitGroup
+	pendingRetry atomic.Bool
 }
 
 // NewDispatcher returns a dispatcher; call Run to fan out in the background.
@@ -106,15 +118,18 @@ func (d *Dispatcher) SetConsumers(automations Automations, mirrors Mirrors) {
 	d.opts.Mirrors = mirrors
 }
 
-// SetSliceManifests attaches the slice manifest projector consumer to the
-// dispatcher during server wiring, before Run starts.
-func (d *Dispatcher) SetSliceManifests(sm SliceManifests) {
-	d.opts.SliceManifests = sm
+// SetProjectRef attaches the commit-watermark FileProjector runner callback to
+// run immediately when commits land (backed by durable checkpoints + bgloop).
+func (d *Dispatcher) SetProjectRef(fn func(ctx context.Context, ref string) error) {
+	d.opts.ProjectRef = fn
 }
 
 // Emit records an event and fans it out (see Flush).
 func (d *Dispatcher) Emit(ctx context.Context, event storage.Event) {
-	if _, err := d.stores.Events.AppendEvent(context.WithoutCancel(ctx), event); err != nil {
+	emitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), emitTimeout)
+	_, err := d.stores.Events.AppendEvent(emitCtx, event)
+	cancel()
+	if err != nil {
 		slog.WarnContext(ctx, "event not recorded", "event", event.Kind, "changeset", event.ChangesetID, "error", err)
 		return
 	}
@@ -126,7 +141,7 @@ func (d *Dispatcher) Emit(ctx context.Context, event storage.Event) {
 // trigger is likely to run. Otherwise it only nudges the background loop, so a
 // request that records an event doesn't wait for mirrors.
 func (d *Dispatcher) Flush(ctx context.Context) {
-	if d.opts.Automations == nil && d.opts.Mirrors == nil && d.opts.SliceManifests == nil {
+	if d.opts.Automations == nil && d.opts.Mirrors == nil && d.opts.ProjectRef == nil {
 		return
 	}
 	if d.opts.Automations == nil || !d.opts.Automations.MayHaveAutomations(ctx) {
@@ -140,12 +155,14 @@ func (d *Dispatcher) Flush(ctx context.Context) {
 		return
 	}
 	done := make(chan struct{})
+	d.inlineWG.Add(1)
 	go func() {
+		defer d.inlineWG.Done()
 		defer func() {
 			<-d.inline
 			close(done)
 		}()
-		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainWindow)
+		drainCtx, cancel := context.WithTimeout(authctx.WithoutAuth(context.WithoutCancel(ctx)), drainWindow)
 		defer cancel()
 		d.drainLogged(drainCtx)
 	}()
@@ -158,6 +175,29 @@ func (d *Dispatcher) Flush(ctx context.Context) {
 	}
 }
 
+// Close waits for any in-flight inline Flush goroutines to finish before
+// shutdown closes the database pool.
+func (d *Dispatcher) Close(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		d.inlineWG.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Nudge asks the background loop to drain now.
 func (d *Dispatcher) Nudge() {
 	select {
@@ -166,14 +206,24 @@ func (d *Dispatcher) Nudge() {
 	}
 }
 
+type waitOutcome int
+
+const (
+	waitCanceled waitOutcome = iota
+	waitActive
+	waitNudged
+)
+
 // Run drains until ctx ends: on a nudge, every 30 seconds for trigger and
-// mirror retries, and prunes completed events every hour.
+// mirror retries, and prunes completed events every hour. Every idle wait is
+// interruptible by Nudge() so scheduled events or inbound webhooks wake an
+// idle deployment immediately rather than starving behind gate().Wait(ctx).
 func (d *Dispatcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	prune := time.NewTicker(pruneInterval)
 	defer prune.Stop()
-	if !d.waitActiveOrNudge(ctx) {
+	if d.waitActiveOrNudge(ctx) == waitCanceled {
 		return
 	}
 	d.drainLogged(ctx)
@@ -182,20 +232,33 @@ func (d *Dispatcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-prune.C:
-			if d.gate().Wait(ctx) != nil {
+			outcome := d.waitActiveOrNudge(ctx)
+			if outcome == waitCanceled {
 				return
+			}
+			if outcome == waitNudged {
+				break
 			}
 			storage.WithLease(ctx, d.opts.Coordinator, "event_prune", d.opts.Owner, 2*time.Minute, func(leaseCtx context.Context) {
 				if err := d.stores.Events.PruneEvents(leaseCtx, time.Now().Add(-historyKeep)); err != nil && leaseCtx.Err() == nil {
 					slog.Warn("prune events", "error", err)
 				}
+				if d.stores.DomainEvents != nil {
+					if err := d.stores.DomainEvents.PruneDomainEvents(leaseCtx, time.Now().UTC().Add(-eventbus.DefaultRetention)); err != nil && leaseCtx.Err() == nil {
+						slog.Warn("prune domain events", "error", err)
+					}
+				}
 			})
 			continue
 		case <-ticker.C:
-			// Retries wait for the server to be in use (internal/activity): an
-			// idle server leaves the database alone.
-			if d.gate().Wait(ctx) != nil {
-				return
+			// Retries wait for the server to be in use (internal/activity) when
+			// no failed events are awaiting lease expiry so an idle server leaves
+			// the database alone, while transient retryable events and nudges
+			// (such as scheduled ticks) are never starved by idle sleep.
+			if !d.pendingRetry.Load() {
+				if d.waitActiveOrNudge(ctx) == waitCanceled {
+					return
+				}
 			}
 		case <-d.nudge:
 		}
@@ -210,7 +273,7 @@ func (d *Dispatcher) gate() *activity.Gate {
 	return activity.Default
 }
 
-func (d *Dispatcher) waitActiveOrNudge(ctx context.Context) bool {
+func (d *Dispatcher) waitActiveOrNudge(ctx context.Context) waitOutcome {
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	active := make(chan error, 1)
@@ -221,13 +284,16 @@ func (d *Dispatcher) waitActiveOrNudge(ctx context.Context) bool {
 	case <-ctx.Done():
 		cancel()
 		<-active
-		return false
+		return waitCanceled
 	case <-d.nudge:
 		cancel()
 		<-active
-		return true
+		return waitNudged
 	case err := <-active:
-		return err == nil
+		if err != nil {
+			return waitCanceled
+		}
+		return waitActive
 	}
 }
 
@@ -239,6 +305,8 @@ func (d *Dispatcher) drainLogged(ctx context.Context) {
 
 // DrainOnce fans out recorded events and drains their consumers.
 func (d *Dispatcher) DrainOnce(ctx context.Context) error {
+	hadTransientErr := false
+	claimedAny := false
 	for range maxBatches {
 		events, err := d.stores.Events.ClaimEvents(ctx, batchSize, eventLease)
 		if err != nil {
@@ -247,35 +315,56 @@ func (d *Dispatcher) DrainOnce(ctx context.Context) error {
 		if len(events) == 0 {
 			break
 		}
+		claimedAny = true
 		for _, event := range events {
-			transientErr := false
-			if d.opts.SliceManifests != nil {
-				if err := d.opts.SliceManifests.FanOut(ctx, event); err != nil {
-					slog.Warn("slice manifest fan-out", "event", event.ID, "kind", event.Kind, "error", err)
-					transientErr = true
+			var transientErr error
+			if d.opts.ProjectRef != nil && (event.Kind == storage.EventChangesetSubmitted || event.Kind == storage.EventPush) {
+				targetRef := strings.TrimSpace(event.TargetRef)
+				if targetRef == "" {
+					targetRef = storage.DefaultTargetRef
+				}
+				projCtx, projCancel := context.WithTimeout(ctx, projectRefTimeout)
+				err := d.opts.ProjectRef(projCtx, targetRef)
+				projCancel()
+				if err != nil {
+					// ProjectRef is an opportunistic low-latency trigger backed by
+					// durable commit-watermark checkpoints and its own background
+					// runner; log and continue so slow/failing projections never
+					// cancel or stall Mirrors / Automations fan-out.
+					slog.Warn("file projector fan-out", "event", event.ID, "kind", event.Kind, "ref", targetRef, "error", err)
 				}
 			}
 			if d.opts.Mirrors != nil {
-				d.opts.Mirrors.FanOut(ctx, event)
+				if err := d.opts.Mirrors.FanOut(ctx, event); err != nil {
+					slog.Warn("mirror fan-out", "event", event.ID, "kind", event.Kind, "error", err)
+					if !errors.Is(err, storage.ErrNotFound) {
+						transientErr = err
+					}
+				}
 			}
 			if d.opts.Automations != nil {
 				ec, err := d.loadContext(ctx, event)
 				if err != nil {
 					slog.Warn("event context", "event", event.ID, "kind", event.Kind, "error", err)
-					if !errors.Is(err, storage.ErrNotFound) {
-						transientErr = true
+					if !errors.Is(err, storage.ErrNotFound) && transientErr == nil {
+						transientErr = err
 					}
 				} else if envelope, err := json.Marshal(d.payload(event, ec)); err != nil {
 					slog.Warn("marshal event payload", "event", event.ID, "error", err)
 				} else if err := d.opts.Automations.FanOut(ctx, event, ec.entities(), envelope); err != nil {
 					slog.Warn("automation fan-out", "event", event.ID, "kind", event.Kind, "error", err)
-					if !errors.Is(err, storage.ErrNotFound) {
-						transientErr = true
+					if !errors.Is(err, storage.ErrNotFound) && transientErr == nil {
+						transientErr = err
 					}
 				}
 			}
-			if transientErr {
-				// Leave the event uncompleted so its lease expires and retries.
+			if transientErr != nil {
+				hadTransientErr = true
+				// Record the failure attempt; dead-letters after maxEventAttempts
+				// so poisoned events never starve batch capacity forever.
+				if ferr := d.stores.Events.FailEvent(ctx, event.ID, transientErr.Error(), maxEventAttempts); ferr != nil {
+					slog.Warn("fail event", "event", event.ID, "error", ferr)
+				}
 				continue
 			}
 			if err := d.stores.Events.CompleteEvent(ctx, event.ID); err != nil {
@@ -285,6 +374,11 @@ func (d *Dispatcher) DrainOnce(ctx context.Context) error {
 		if len(events) < batchSize {
 			break
 		}
+	}
+	if hadTransientErr {
+		d.pendingRetry.Store(true)
+	} else if claimedAny {
+		d.pendingRetry.Store(false)
 	}
 	if d.opts.Automations != nil {
 		d.opts.Automations.Drain(ctx)

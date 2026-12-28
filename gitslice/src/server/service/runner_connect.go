@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"gitslice.io/gitslice/server/internal/authz"
 	"gitslice.io/gitslice/server/internal/runnerhub"
+	"gitslice.io/gitslice/server/service/notification"
 	"gitslice.io/gitslice/server/storage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -58,6 +63,9 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 	if err != nil {
 		return err
 	}
+	if err := requireUnrestrictedKey(ctx, subjectID); err != nil {
+		return err
+	}
 	first, err := stream.Recv()
 	if errors.Is(err, io.EOF) {
 		return status.Error(codes.InvalidArgument, "register message is required")
@@ -85,6 +93,7 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 	if err != nil {
 		return grpcError(err)
 	}
+	s.notifyRunnerUpdated(ctx, account, daemon.Id)
 
 	eventsOnly := isEventsOnlyDaemonRuntime(reg.Runtime)
 	capacity := int(max(reg.GetCheckConcurrency(), 0))
@@ -98,8 +107,10 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 			Send:     make(chan *corev1.ServerMessage, 64),
 			Done:     make(chan struct{}),
 		}
+		s.registerEventsConn(conn)
 	} else {
 		conn = s.hub.RegisterDaemon(daemon.Id, storage.InstanceKey(daemon.Id, reg.GetInstanceId()), capacity)
+		s.untrackStandbyDaemon(daemon.Id)
 	}
 	var lastConnLeaseAt time.Time
 	if s.leases != nil && !eventsOnly {
@@ -114,6 +125,7 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 	defer func() {
 		unregistered := true
 		if eventsOnly {
+			s.unregisterEventsConn(conn)
 			close(conn.Done)
 		} else {
 			unregistered = s.hub.UnregisterDaemon(conn)
@@ -139,7 +151,9 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 				shouldMarkOffline = false
 			}
 			if shouldMarkOffline {
-				_ = s.Agents.SetDaemonStatus(background, daemon.Id, "offline")
+				if err := s.Agents.SetDaemonStatus(background, daemon.Id, "offline"); err == nil {
+					s.notifyRunnerUpdated(background, account, daemon.Id)
+				}
 			}
 		}
 		if !eventsOnly && unregistered && s.dispatcher != nil {
@@ -148,7 +162,10 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 	}()
 
 	if err := stream.Send(&corev1.ServerMessage{
-		Payload: &corev1.ServerMessage_Registered{Registered: &corev1.DaemonRegistered{DaemonId: daemon.Id}},
+		Payload: &corev1.ServerMessage_Registered{Registered: &corev1.DaemonRegistered{
+			DaemonId:         daemon.Id,
+			LatestCliVersion: s.LatestCLIVersion(ctx),
+		}},
 	}); err != nil {
 		return grpcError(err)
 	}
@@ -187,6 +204,23 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 
 	var eventSubCancel context.CancelFunc
 	var eventSubDone chan struct{}
+	var eventCursorMu sync.Mutex
+	var lastEventCursor string
+	var inboxSubActive bool
+	getLastCursor := func() string {
+		eventCursorMu.Lock()
+		c := lastEventCursor
+		eventCursorMu.Unlock()
+		return c
+	}
+	setLastCursor := func(c string) {
+		if c == "" {
+			return
+		}
+		eventCursorMu.Lock()
+		lastEventCursor = c
+		eventCursorMu.Unlock()
+	}
 	stopEventSub := func() {
 		if eventSubCancel != nil {
 			eventSubCancel()
@@ -215,6 +249,11 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 		}
 		switch p := msg.Payload.(type) {
 		case *corev1.DaemonMessage_Heartbeat:
+			if !conn.HasRuns() && s.gate != nil && !s.gate.Awake() {
+				// Scale-to-zero idle mode: defer SQL heartbeats until real
+				// traffic wakes the gate so an idle runner never wakes SQL.
+				continue
+			}
 			now := time.Now()
 			nextIdleAt := s.daemonHeartbeat(ctx, daemon.Id, conn, idleStatusAt, now)
 			if nextIdleAt.IsZero() {
@@ -229,6 +268,7 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 				if latest, err := s.Agents.GetDaemon(ctx, daemon.Id); err == nil && latest.GetLastSeenAt() != "" {
 					lastSeenByThisConn = latest.GetLastSeenAt()
 				}
+				s.notifyRunnerUpdated(ctx, account, daemon.Id)
 			}
 			idleStatusAt = nextIdleAt
 		case *corev1.DaemonMessage_Detach:
@@ -237,70 +277,297 @@ func (s *RunnerService) connectStream(stream runnerConnectStream) error {
 			}
 			// The daemon has nothing running and polls from here on. Count
 			// this as a sign of life, so it stays online until its first poll.
-			_ = s.Agents.SetDaemonStatus(ctx, daemon.Id, "online")
+			if err := s.Agents.SetDaemonStatus(ctx, daemon.Id, "online"); err == nil {
+				s.notifyRunnerUpdated(ctx, account, daemon.Id)
+			}
 			detached = true
 			return nil
 		case *corev1.DaemonMessage_CheckUpdate:
 			s.handleCheckRunUpdate(ctx, daemon.Id, conn, p.CheckUpdate)
 		case *corev1.DaemonMessage_SubscribeEvents:
+			wasInboxActive := inboxSubActive
 			stopEventSub()
+			prevCursor := getLastCursor()
 			sub := p.SubscribeEvents
-			if s.watch == nil || sub == nil || (len(sub.GetChangesetIds()) == 0 && len(sub.GetAutomationRunIds()) == 0 && !sub.GetIncludeInbox()) {
+			if s.watch == nil || sub == nil ||
+				(len(sub.GetChangesetIds()) == 0 &&
+					len(sub.GetAutomationRunIds()) == 0 &&
+					!sub.GetIncludeInbox() &&
+					len(sub.GetSliceRefs()) == 0 &&
+					len(sub.GetAccountRunners()) == 0 &&
+					len(sub.GetAccountAutomations()) == 0 &&
+					len(sub.GetLogRunIds()) == 0) {
+				inboxSubActive = false
 				continue
 			}
+			sinceCursor := strings.TrimSpace(sub.GetSinceCursor())
+			if sinceCursor == "" && wasInboxActive && sub.GetIncludeInbox() && prevCursor != "" {
+				// Seed the replacement watch session from the last cursor emitted
+				// before teardown so zero inbox notifications are lost across the gap.
+				sinceCursor = prevCursor
+			}
+			inboxSubActive = sub.GetIncludeInbox()
 			subCtx, cancelSub := context.WithCancel(ctx)
 			done := make(chan struct{})
 			eventSubCancel = cancelSub
 			eventSubDone = done
-			deps := watchDeps{
-				Auth:          s.Auth,
-				Changesets:    s.Changesets,
-				Slices:        s.Slices,
-				Checks:        s.Checks,
-				Automations:   s.Automations,
-				Notifications: s.Notifications,
-				AutomationSvc: s.automationSvc,
-				Watch:         s.watch,
+			var authFolderRead notification.AutomationFolderReadAuthorizer
+			if s.automationSvc != nil {
+				authFolderRead = s.automationSvc.ensureAutomationFolderRunReadAccess
 			}
-			opts := watchSessionOptions{
+			deps := notification.WatchDeps{
+				Auth:                          s.Auth,
+				Changesets:                    s.Changesets,
+				Slices:                        s.Slices,
+				Checks:                        s.Checks,
+				Automations:                   s.Automations,
+				Notifications:                 s.Notifications,
+				Agents:                        s.Agents,
+				DomainEvents:                  s.watch.DomainEvents(),
+				AuthorizeAutomationFolderRead: authFolderRead,
+				ListAccountRunners:            s.listAuthorizedAccountRunners,
+				AutomationRunProto:            automationRunProto,
+				Watch:                         s.watch,
+			}
+			logAfterSeq := make(map[string]int64, len(sub.GetLogAfterSeq()))
+			for k, v := range sub.GetLogAfterSeq() {
+				logAfterSeq[k] = v
+			}
+			opts := notification.WatchSessionOptions{
 				SubjectID:            subjectID,
 				ChangesetIDs:         append([]string(nil), sub.GetChangesetIds()...),
 				AutomationRunIDs:     append([]string(nil), sub.GetAutomationRunIds()...),
+				SliceRefs:            append([]*corev1.SliceRef(nil), sub.GetSliceRefs()...),
+				AccountRunners:       append([]string(nil), sub.GetAccountRunners()...),
+				AccountAutomations:   append([]string(nil), sub.GetAccountAutomations()...),
+				LogRunIDs:            append([]string(nil), sub.GetLogRunIds()...),
+				LogAfterSeq:          logAfterSeq,
+				SinceCursor:          sinceCursor,
 				IncludeInbox:         sub.GetIncludeInbox(),
 				IncludeSnapshot:      true,
 				IncludeInboxSnapshot: false,
 				EmitHeartbeats:       false,
 				SkipUnauthorized:     true,
 			}
+			logTracker := newDaemonLogCursorTracker(logAfterSeq)
 			go func() {
 				defer close(done)
-				_ = runWatchSession(subCtx, deps, opts, daemonEventSink{conn: conn})
+				sink := daemonEventSink{
+					ctx:       subCtx,
+					conn:      conn,
+					onSent:    setLastCursor,
+					onLogSent: logTracker.Record,
+				}
+				for {
+					err := notification.RunWatchSession(subCtx, deps, opts, sink)
+					if err == nil || subCtx.Err() != nil {
+						return
+					}
+					select {
+					case <-conn.Done:
+						return
+					default:
+					}
+					// Only retry on transient send-buffer backpressure; exit immediately
+					// on closed pipes, invalid arguments, permission errors, or other
+					// non-retryable failures.
+					if status.Code(err) != codes.ResourceExhausted {
+						return
+					}
+					// Delivery failed (send buffer backpressure): wait briefly,
+					// emit a resync hint, and resume from the last confirmed cursor
+					// without having advanced seen* state.
+					timer := time.NewTimer(250 * time.Millisecond)
+					select {
+					case <-subCtx.Done():
+						timer.Stop()
+						return
+					case <-conn.Done:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					if c := getLastCursor(); c != "" {
+						opts.SinceCursor = c
+					}
+					if lo := logTracker.Snapshot(); len(lo) > 0 {
+						opts.LogAfterSeq = lo
+					}
+					_ = sink.Send(&corev1.WatchEvent{
+						Kind:      "resync",
+						Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+						Cursor:    getLastCursor(),
+						Summary:   "event delivery backpressure; resync required",
+					})
+				}
 			}()
 		}
 	}
 }
 
+var daemonEventSendTimeout = 500 * time.Millisecond
+
+type daemonLogCursor struct {
+	sourceRunID   string
+	sourceKind    string
+	sourceAttempt int32
+	offset        int64
+}
+
+type daemonLogCursorTracker struct {
+	mu      sync.Mutex
+	cursors map[string]daemonLogCursor
+}
+
+func newDaemonLogCursorTracker(initial map[string]int64) *daemonLogCursorTracker {
+	cursors := make(map[string]daemonLogCursor, len(initial))
+	for k, v := range initial {
+		id := strings.TrimSpace(k)
+		if id == "" {
+			continue
+		}
+		if v < 0 {
+			v = 0
+		}
+		cursors[id] = daemonLogCursor{offset: v}
+	}
+	return &daemonLogCursorTracker{cursors: cursors}
+}
+
+func (t *daemonLogCursorTracker) Record(ev *corev1.WatchEvent) {
+	if t == nil || ev == nil || ev.GetKind() != "run.log" {
+		return
+	}
+	runID := strings.TrimSpace(ev.GetRunId())
+	offset := ev.GetLogOffset()
+	if runID == "" || offset <= 0 {
+		return
+	}
+	srcRunID := strings.TrimSpace(ev.GetLogSourceRunId())
+	srcKind := strings.TrimSpace(ev.GetLogSourceKind())
+	srcAttempt := ev.GetLogSourceAttempt()
+	hasNewSource := srcRunID != "" || srcKind != "" || srcAttempt > 0
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	prev, exists := t.cursors[runID]
+	if !exists {
+		t.cursors[runID] = daemonLogCursor{
+			sourceRunID:   srcRunID,
+			sourceKind:    srcKind,
+			sourceAttempt: srcAttempt,
+			offset:        offset,
+		}
+		return
+	}
+	hasPrevSource := prev.sourceRunID != "" || prev.sourceKind != "" || prev.sourceAttempt > 0
+	if hasNewSource && !hasPrevSource {
+		// Replace untagged initial seed with authoritative delivered source cursor.
+		t.cursors[runID] = daemonLogCursor{
+			sourceRunID:   srcRunID,
+			sourceKind:    srcKind,
+			sourceAttempt: srcAttempt,
+			offset:        offset,
+		}
+		return
+	}
+	if hasNewSource && hasPrevSource &&
+		(prev.sourceRunID != srcRunID || prev.sourceKind != srcKind || prev.sourceAttempt != srcAttempt) {
+		// Never let a stale lower attempt clobber a newer attempt of the same source kind.
+		if srcKind == prev.sourceKind && prev.sourceAttempt > 0 && srcAttempt > 0 && srcAttempt < prev.sourceAttempt {
+			return
+		}
+		t.cursors[runID] = daemonLogCursor{
+			sourceRunID:   srcRunID,
+			sourceKind:    srcKind,
+			sourceAttempt: srcAttempt,
+			offset:        offset,
+		}
+		return
+	}
+	if offset > prev.offset {
+		prev.offset = offset
+		t.cursors[runID] = prev
+	}
+}
+
+func (t *daemonLogCursorTracker) Snapshot() map[string]int64 {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.cursors) == 0 {
+		return nil
+	}
+	cp := make(map[string]int64, len(t.cursors))
+	for k, c := range t.cursors {
+		cp[k] = c.offset
+	}
+	return cp
+}
+
 type daemonEventSink struct {
-	conn *runnerhub.DaemonConn
+	ctx       context.Context
+	conn      *runnerhub.DaemonConn
+	onSent    func(cursor string)
+	onLogSent func(ev *corev1.WatchEvent)
 }
 
 func (s daemonEventSink) Send(ev *corev1.WatchEvent) error {
 	if s.conn == nil {
-		return nil
+		return io.ErrClosedPipe
 	}
-	s.conn.TrySend(&corev1.ServerMessage{
+	select {
+	case <-s.conn.Done:
+		return io.ErrClosedPipe
+	default:
+	}
+	ctx := s.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	msg := &corev1.ServerMessage{
 		Payload: &corev1.ServerMessage_EventNotice{EventNotice: ev},
-	})
-	return nil
+	}
+	timeout := daemonEventSendTimeout
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.conn.Done:
+		return io.ErrClosedPipe
+	case <-ctx.Done():
+		return ctx.Err()
+	case s.conn.Send <- msg:
+		if ev != nil {
+			if s.onSent != nil && ev.GetCursor() != "" && ev.GetKind() != "heartbeat" {
+				s.onSent(ev.GetCursor())
+			}
+			if s.onLogSent != nil && ev.GetKind() == "run.log" && ev.GetRunId() != "" && ev.GetLogOffset() > 0 {
+				s.onLogSent(ev)
+			}
+		}
+		return nil
+	case <-timer.C:
+		return status.Error(codes.ResourceExhausted, "daemon event send queue full")
+	}
 }
 
 // daemonHeartbeat records a heartbeat on a daemon's Connect stream. While the
 // server is busy, or the process runs checks, it marks the daemon online and
-// renews the process's claims on its check runs. Otherwise it leaves the
-// database alone except every idleDaemonStatusEvery, when it marks the daemon
-// online until the next such write is due. It returns when it last made that
-// idle write (zero after a busy heartbeat).
+// renews the process's claims on its check runs. When an explicit ActivityGate
+// is configured and asleep with no active runs, SQL heartbeats are deferred
+// entirely until the gate wakes. Otherwise it leaves the database alone except
+// every idleDaemonStatusEvery, when it marks the daemon online until the next
+// such write is due. It returns when it last made that idle write (zero after
+// a busy heartbeat).
 func (s *RunnerService) daemonHeartbeat(ctx context.Context, daemonID string, conn *runnerhub.DaemonConn, idleStatusAt, now time.Time) time.Time {
+	if !conn.HasRuns() && s.gate != nil && !s.gate.Awake() {
+		return idleStatusAt
+	}
 	if s.activityGate().Awake() || conn.HasRuns() {
 		if !idleStatusAt.IsZero() {
 			// Clear the long idle standby horizon now that this stream is busy
@@ -338,4 +605,78 @@ func daemonSeenAfter(currentRFC, observedRFC string) bool {
 		return false
 	}
 	return cur.After(obs)
+}
+
+// listAuthorizedAccountRunners returns enriched runner records visible to
+// subjectID for account so WatchEvents can populate WatchEvent.runner directly.
+func (s *RunnerService) listAuthorizedAccountRunners(ctx context.Context, subjectID, account string) ([]*corev1.AgentDaemon, error) {
+	if s == nil || s.Agents == nil {
+		return nil, nil
+	}
+	account = strings.ToLower(strings.TrimSpace(account))
+	if account == "" {
+		return nil, nil
+	}
+	if err := authorizeAccount(ctx, s.Auth, subjectID, account, authz.ActionRead); err != nil {
+		return nil, err
+	}
+	isAdmin, err := canAuthorizeAccount(ctx, s.Auth, subjectID, account, authz.ActionAdmin)
+	if err != nil {
+		return nil, err
+	}
+	manageable := !hasRestrictedKey(ctx, subjectID)
+	accountDaemons, err := s.Agents.ListDaemonsForAccounts(ctx, []string{account})
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	seen := make(map[string]bool, len(accountDaemons))
+	daemons := make([]*corev1.AgentDaemon, 0, len(accountDaemons))
+	for _, d := range accountDaemons {
+		if d == nil || seen[d.GetId()] {
+			continue
+		}
+		seen[d.GetId()] = true
+		if isAdmin {
+			d.Manageable = manageable
+		}
+		daemons = append(daemons, d)
+	}
+	if isAdmin && s.Slices != nil {
+		for _, d := range accountAssociatedDaemons(ctx, account, s.Agents, s.Slices) {
+			if d == nil || seen[d.GetId()] {
+				continue
+			}
+			seen[d.GetId()] = true
+			daemons = append(daemons, d)
+		}
+	}
+	if len(daemons) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(daemons))
+	for i, d := range daemons {
+		ids[i] = d.GetId()
+	}
+	if owners, oerr := s.Agents.DaemonSubjects(ctx, ids); oerr == nil {
+		for _, d := range daemons {
+			if owners[d.GetId()] == subjectID {
+				d.Mine = true
+				if manageable {
+					d.Manageable = true
+				}
+			}
+		}
+	}
+	sort.SliceStable(daemons, func(i, j int) bool { return daemons[i].CreatedAt < daemons[j].CreatedAt })
+	if err := s.attachCISlices(ctx, subjectID, daemons); err != nil {
+		return nil, err
+	}
+	if s.Slices != nil {
+		if err := s.attachExposures(ctx, subjectID, daemons); err != nil {
+			return nil, err
+		}
+	}
+	s.attachGroups(ctx, subjectID, daemons)
+	s.attachStats24h(ctx, daemons)
+	return daemons, nil
 }
